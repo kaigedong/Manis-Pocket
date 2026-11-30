@@ -169,11 +169,12 @@ fn open_settings_pane(cx: &mut App, initial_pane: Option<settings_ui::Pane>) {
             }
         }
     }
-    let bounds = Bounds::centered(None, size(px(720.0), px(520.0)), cx);
+    let bounds = Bounds::centered(None, size(px(720.0), px(580.0)), cx);
     let database = storage_path();
     let opened = gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(560.0), px(420.0))),
             titlebar: Some(TitlebarOptions {
                 title: Some(SharedString::from("Manis Pocket 设置")),
                 ..Default::default()

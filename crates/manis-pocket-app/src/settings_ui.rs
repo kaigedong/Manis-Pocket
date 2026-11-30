@@ -11,6 +11,7 @@ use gpui::{
 };
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
@@ -149,7 +150,7 @@ fn pick_row(
     set: fn(&mut Settings, &str),
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    let mut picker = h_flex().gap_1();
+    let mut picker = h_flex().gap_1().flex_shrink_0();
     for (value, text) in options {
         let chosen = current == *value;
         let mut button = div()
@@ -158,6 +159,7 @@ fn pick_row(
             .py_0p5()
             .rounded(px(4.0))
             .text_xs()
+            .whitespace_nowrap()
             .cursor_pointer();
         button = if chosen {
             button
@@ -182,7 +184,9 @@ fn pick_row(
     }
     h_flex()
         .w_full()
+        .items_center()
         .justify_between()
+        .gap_3()
         .py_1p5()
         .child(div().text_sm().child(label))
         .child(picker)
@@ -257,6 +261,7 @@ fn group_label(text: &'static str) -> AnyElement {
 fn note(text: impl Into<SharedString>) -> AnyElement {
     let text: SharedString = text.into();
     div()
+        .w_full()
         .text_sm()
         .text_color(gpui::black().opacity(0.5))
         .child(text)
@@ -270,44 +275,53 @@ impl Render for SettingsView {
             .as_ref()
             .and_then(|store| store.read(cx).badge_version().map(str::to_owned));
 
-        let sidebar = v_flex()
+        let sidebar = div()
             .w(px(160.0))
+            .flex_shrink_0()
             .h_full()
-            .items_start()
-            .gap_0p5()
-            .p_2()
-            .children(Pane::ALL.map(|pane| {
-                let mut row = h_flex()
-                    .id(SharedString::from(pane.title()))
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                v_flex()
                     .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .text_sm()
-                    .cursor_pointer();
-                if self.pane == pane {
-                    row = row.bg(gpui::black().opacity(0.08));
-                }
-                let badge = (pane == Pane::Updates)
-                    .then(|| update_badge.clone())
-                    .flatten();
-                row.hover(|row| row.bg(gpui::black().opacity(0.04)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_pane(pane, cx)))
-                    .child(pane.title())
-                    .children(badge.map(|version| {
-                        div()
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(gpui::rgb(0x0A84FF).opacity(0.14))
-                            .text_color(gpui::rgb(0x0A84FF))
-                            .text_xs()
-                            .child(version)
+                    .items_start()
+                    .gap_0p5()
+                    .p_2()
+                    .children(Pane::ALL.map(|pane| {
+                        let mut row = h_flex()
+                            .id(SharedString::from(pane.title()))
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .cursor_pointer();
+                        if self.pane == pane {
+                            row = row.bg(gpui::black().opacity(0.08));
+                        }
+                        let badge = (pane == Pane::Updates)
+                            .then(|| update_badge.clone())
+                            .flatten();
+                        row.hover(|row| row.bg(gpui::black().opacity(0.04)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_pane(pane, cx)))
+                            .child(pane.title())
+                            .children(badge.map(|version| {
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(gpui::rgb(0x0A84FF).opacity(0.14))
+                                    .text_color(gpui::rgb(0x0A84FF))
+                                    .text_xs()
+                                    .child(version)
+                            }))
                     }))
-            }));
+                    .overflow_y_scrollbar()
+                    .id("settings-sidebar"),
+            );
 
         let content = self.render_pane(cx);
 
@@ -317,7 +331,23 @@ impl Render for SettingsView {
             .bg(gpui::white())
             .text_color(gpui::black())
             .child(sidebar)
-            .child(div().flex_1().h_full().px_4().py_3().child(content))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .child(content)
+                            .overflow_y_scrollbar()
+                            .id(("settings-content", self.pane as usize)),
+                    ),
+            )
     }
 }
 
@@ -404,7 +434,7 @@ impl SettingsView {
                     "popup-position",
                     "面板位置",
                     &[("statusItem", "菜单栏图标下方"), ("center", "屏幕中央")],
-                    &self.settings.popup_position,
+                    effective_popup_position(&self.settings.popup_position),
                     |settings, value| settings.popup_position = value.to_string(),
                     cx,
                 ));
@@ -493,6 +523,7 @@ impl SettingsView {
                     "面板尺寸 {}×{}（窗口宽高，单位 pt）",
                     self.settings.window_width, self.settings.window_height
                 )));
+                #[cfg(target_os = "linux")]
                 rows.push(note("Wayland 下面板位置由合成器决定，需要用 windowrule"));
             }
             Pane::Pins => {
@@ -893,6 +924,16 @@ impl SettingsView {
     }
 }
 
+/// Mirrors `main::panel_bounds`: every non-`"center"` value (including legacy
+/// SwiftUI values like `"cursor"`) opens under the menu-bar icon.
+fn effective_popup_position(value: &str) -> &str {
+    if value == "center" {
+        "center"
+    } else {
+        "statusItem"
+    }
+}
+
 /// `/ip4/0.0.0.0/tcp/31774` is noise in a settings row; the port is what matters.
 fn short_address(address: &str) -> String {
     let port = address.rsplit('/').next().unwrap_or(address);
@@ -905,12 +946,20 @@ fn short_address(address: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::short_address;
+    use super::{effective_popup_position, short_address};
 
     #[test]
     fn a_listen_address_reads_as_a_port() {
         assert_eq!(short_address("/ip4/0.0.0.0/tcp/31774"), "端口 31774");
         assert_eq!(short_address("/ip6/::/tcp/31774"), "端口 31774");
         assert_eq!(short_address("nonsense"), "nonsense");
+    }
+
+    #[test]
+    fn legacy_popup_positions_highlight_status_item() {
+        assert_eq!(effective_popup_position("center"), "center");
+        assert_eq!(effective_popup_position("statusItem"), "statusItem");
+        assert_eq!(effective_popup_position("cursor"), "statusItem");
+        assert_eq!(effective_popup_position("window"), "statusItem");
     }
 }

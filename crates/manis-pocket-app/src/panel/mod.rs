@@ -9,12 +9,14 @@ use crate::*;
 mod list;
 mod metrics;
 pub(crate) mod preview_window;
+mod tabs;
 mod timeline;
 mod zoom;
 
 pub(crate) use list::HistoryList;
 use metrics::*;
 pub(crate) use metrics::{PANEL_MARGIN, TIMELINE_RAIL_WIDTH};
+pub(crate) use tabs::{PanelMode, PanelTab};
 
 /// Delay before opening the floating preview window from a closed state so
 /// fast vertical mouse movement across rows never flashes a window.
@@ -84,12 +86,27 @@ pub(crate) struct HistoryPanel {
     timeline: std::sync::Arc<timeline::TimelineIndex>,
     /// Hover/scrub pointer state shared across frames for the timeline rail.
     timeline_interaction: timeline::TimelineInteraction,
+    /// Floating menu-bar popup vs persistent standalone hub window.
+    mode: PanelMode,
+    /// Currently selected top-level tab in the segmented bar.
+    active_tab: PanelTab,
+    /// Cached snapshot of paired/discovered devices & sync status for the tabs.
+    device_snapshot: tabs::DeviceSnapshot,
     /// Shared app updater state for the Manis-style top-bar update pill.
     updater: Option<Entity<updater::UpdateStore>>,
 }
 
 impl HistoryPanel {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_mode(PanelMode::Popup, PanelTab::Clipboard, window, cx)
+    }
+
+    pub(crate) fn new_with_mode(
+        mode: PanelMode,
+        initial_tab: PanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let database = storage_path();
         let history = history();
         let settings = settings::Settings::load(&database);
@@ -99,7 +116,7 @@ impl HistoryPanel {
         let all_items = all_metadata.clone();
 
         let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(SharedString::from("搜索")));
+            cx.new(|cx| InputState::new(window, cx).placeholder(SharedString::from("搜索剪贴板…")));
         let pins_position = settings.pins_position.clone();
         let arranged = rows::arrange(all_items.clone(), &pins_position, &settings.sort_by);
         // The panel opens with nothing highlighted: a highlighted row in the
@@ -144,23 +161,27 @@ impl HistoryPanel {
         });
         let scroll_handle = list.read(cx).scroll_handle().clone();
 
-        // The macOS panel disappears as soon as it stops being the active
-        // window. Guard on a first activation so startup cannot dismiss it.
-        let mut seen_active = false;
-        cx.observe_window_activation(window, move |_this, window, _cx| {
-            if window.is_window_active() {
-                seen_active = true;
-            } else if seen_active {
-                window.remove_window();
-            }
-        })
-        .detach();
+        // The floating popup disappears as soon as it loses focus. Standalone
+        // hub windows stay resident so users can browse devices or chat freely.
+        if mode == PanelMode::Popup {
+            let mut seen_active = false;
+            cx.observe_window_activation(window, move |_this, window, _cx| {
+                if window.is_window_active() {
+                    seen_active = true;
+                } else if seen_active {
+                    window.remove_window();
+                }
+            })
+            .detach();
+        }
 
-        // The search box is the panel's primary target: without focus no input
-        // handler is registered, and macOS routes keystrokes straight into the
-        // buffer instead of letting the IME compose.
-        let focus_handle = input.read(cx).focus_handle(cx);
-        window.focus(&focus_handle, cx);
+        // The search box is the clipboard tab's primary target: without focus
+        // no input handler is registered, and macOS routes keystrokes straight
+        // into the buffer instead of letting the IME compose.
+        if initial_tab == PanelTab::Clipboard {
+            let focus_handle = input.read(cx).focus_handle(cx);
+            window.focus(&focus_handle, cx);
+        }
 
         // Sync runs only when the user enabled it; the observer lives in the
         // core's threads and talks to us through a channel.
@@ -191,6 +212,8 @@ impl HistoryPanel {
         if let Some(store) = &updater {
             cx.observe(store, |_, _, cx| cx.notify()).detach();
         }
+
+        let device_snapshot = load_device_snapshot(&history);
 
         Self {
             history,
@@ -225,8 +248,52 @@ impl HistoryPanel {
             scroll_handle,
             timeline,
             timeline_interaction: timeline::TimelineInteraction::default(),
+            mode,
+            active_tab: initial_tab,
+            device_snapshot,
             updater,
         }
+    }
+
+    /// Switches the active tab, keeping search focus and image preview tidy.
+    pub(crate) fn set_active_tab(
+        &mut self,
+        tab: PanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab == tab {
+            return;
+        }
+        if tab != PanelTab::Clipboard {
+            self.cancel_image_preview(cx);
+            self.device_snapshot = load_device_snapshot(&self.history);
+        } else {
+            let focus_handle = self.input.read(cx).focus_handle(cx);
+            window.focus(&focus_handle, cx);
+        }
+        self.active_tab = tab;
+        cx.notify();
+    }
+
+    pub(crate) fn request_pairing(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        sync_runtime::remember_pairing(&peer_id);
+        self.history.sync_request_pairing(peer_id);
+        self.device_snapshot = load_device_snapshot(&self.history);
+        cx.notify();
+    }
+
+    pub(crate) fn accept_pairing(&mut self, peer_id: String, pin: String, cx: &mut Context<Self>) {
+        self.history.sync_accept_pairing(peer_id.clone(), pin);
+        sync_runtime::forget_pairing(&peer_id);
+        self.device_snapshot = load_device_snapshot(&self.history);
+        cx.notify();
+    }
+
+    pub(crate) fn reject_pairing(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        sync_runtime::forget_pairing(&peer_id);
+        self.device_snapshot = load_device_snapshot(&self.history);
+        cx.notify();
     }
 
     /// Reloads settings and history metadata from SQLite (called when an agent
@@ -234,6 +301,7 @@ impl HistoryPanel {
     pub(crate) fn reload_history(&mut self, cx: &mut Context<Self>) {
         self.settings = settings::Settings::load(&storage_path());
         self.all_items = self.history.load_metadata().unwrap_or_default();
+        self.device_snapshot = load_device_snapshot(&self.history);
         self.refresh(cx);
         cx.notify();
     }
@@ -247,14 +315,24 @@ impl HistoryPanel {
             }
             sync_runtime::SyncNotice::Listening(address) => {
                 eprintln!("sync listening on {address}");
+                self.device_snapshot = load_device_snapshot(&self.history);
+                cx.notify();
             }
             sync_runtime::SyncNotice::Error(message) => {
                 eprintln!("sync error: {message}");
+                self.device_snapshot = load_device_snapshot(&self.history);
+                cx.notify();
             }
-            // A pairing request needs the user to compare a code, and nothing on
-            // the panel can show it, so the window that can is brought forward.
-            sync_runtime::SyncNotice::PairingRequest { .. } => open_settings(cx),
-            sync_runtime::SyncNotice::PeersChanged => {}
+            sync_runtime::SyncNotice::PairingRequest { .. } => {
+                self.device_snapshot = load_device_snapshot(&self.history);
+                self.active_tab = PanelTab::Devices;
+                self.cancel_image_preview(cx);
+                cx.notify();
+            }
+            sync_runtime::SyncNotice::PeersChanged => {
+                self.device_snapshot = load_device_snapshot(&self.history);
+                cx.notify();
+            }
         }
     }
 
@@ -1000,52 +1078,6 @@ impl HistoryPanel {
 
         Some(bar.into_any_element())
     }
-
-    /// The action footer: the rows the macOS build puts under the list, minus the
-    /// two that emptied the history — deleting everything from a menu one misclick
-    /// away was not worth the shortcut.
-    fn render_footer(&self, cx: &mut Context<Self>) -> AnyElement {
-        // The rows carry the action and nothing else: the shortcuts still work,
-        // but printing them here made a menu look like a cheat sheet.
-        let row = |id: &'static str, label: &'static str| {
-            h_flex()
-                .id(id)
-                .w_full()
-                .min_h(px(ROW_MIN_HEIGHT))
-                .px_2()
-                .text_size(px(13.0))
-                .rounded(px(ROW_CORNER))
-                .hover(|style| style.bg(gpui::black().opacity(0.06)))
-                .cursor_pointer()
-                .child(div().child(label))
-        };
-
-        v_flex()
-            .w_full()
-            .child(
-                div()
-                    .mx_1p5()
-                    .mb_1p5()
-                    .h(px(1.0))
-                    .bg(gpui::black().opacity(0.08)),
-            )
-            .child(row("footer-preferences", "偏好设置…").on_click(cx.listener(
-                |_, _, window, cx| {
-                    let _ = window;
-                    open_settings(cx);
-                },
-            )))
-            .child(
-                row("footer-about", "关于").on_click(cx.listener(|_, _, _, cx| {
-                    // The version, the project page and the upstream credit live
-                    // in their own window: a menu item that silently did nothing
-                    // off macOS was the old behaviour.
-                    open_about(cx);
-                })),
-            )
-            .child(row("footer-quit", "退出").on_click(cx.listener(|_, _, _, cx| cx.quit())))
-            .into_any_element()
-    }
 }
 
 impl HistoryPanel {
@@ -1058,25 +1090,27 @@ impl HistoryPanel {
         } else {
             0.0
         };
-        // Everything that is not the list: search row, filter bar, footer and the
-        // status line. Under-counting these clipped the last row.
-        let chrome = HEADER_HEIGHT
+        let search = if self.settings.show_search {
+            SEARCH_BAR_HEIGHT
+        } else {
+            0.0
+        };
+        // Chrome around the list: top brand bar, segmented tab bar, embedded
+        // search bar, app filter, and single-row footer.
+        let chrome = TOP_BAR_HEIGHT
+            + TAB_BAR_HEIGHT
+            + search
             + if self.source_apps().len() >= 2 {
                 APP_FILTER_HEIGHT
             } else {
                 0.0
             }
-            + footer
-            + if self.settings.show_footer {
-                STATUS_HEIGHT
-            } else {
-                0.0
-            };
+            + footer;
         let content = rows * ROW_PITCH + chrome;
-        let min_height = HEADER_HEIGHT + 5.0;
+        let min_height = (TOP_BAR_HEIGHT + TAB_BAR_HEIGHT + footer + 220.0).max(320.0);
         let max_height = self.settings.window_height.max(min_height as f64) as f32;
         let height = content.clamp(min_height, max_height);
-        let width = if self.preview_open {
+        let width = if self.preview_open && self.active_tab == PanelTab::Clipboard {
             self.settings.window_width + self.settings.preview_width
         } else {
             self.settings.window_width
@@ -1092,29 +1126,154 @@ impl HistoryPanel {
             .len()
             .min(self.settings.window_height.max(1.0) as usize)
     }
+
+    /// Top bar matching the `magpie` popup: brand icon + title on the left,
+    /// optional update pill + `↻` / `↗` / `⚙` icon buttons on the right.
+    fn render_top_bar(
+        &self,
+        update_pill: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut left = h_flex().items_center().gap_2().flex_1().min_w(px(0.0));
+        if let Some(icon) = tabs::brand_icon() {
+            left = left.child(img(icon).size(px(18.0)).rounded(px(4.0)));
+        }
+        if self.settings.show_title {
+            left = left.child(
+                div()
+                    .text_size(px(14.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(gpui::rgb(tabs::INK_PRIMARY))
+                    .child(SharedString::from("Manis Pocket")),
+            );
+        }
+
+        let current_tab = self.active_tab;
+        let mut actions = h_flex().items_center().gap_1().flex_shrink_0();
+        if let Some(pill) = update_pill {
+            actions = actions.child(pill);
+        }
+        actions = actions.child(tabs::header_icon_button(
+            "top-refresh",
+            gpui_kit::assets::IconName::RefreshCw,
+            "刷新列表与设备状态",
+            cx.listener(|this, _, _, cx| {
+                this.reload_history(cx);
+            }),
+        ));
+        if self.mode == PanelMode::Popup {
+            actions = actions.child(tabs::header_icon_button(
+                "top-popout",
+                gpui_kit::assets::IconName::SquareArrowOutUpRight,
+                "在独立窗口打开",
+                move |_, window, cx| {
+                    open_hub_window(cx, current_tab);
+                    window.remove_window();
+                },
+            ));
+        }
+        actions = actions.child(tabs::header_icon_button(
+            "top-settings",
+            gpui_kit::assets::IconName::Settings,
+            "偏好设置",
+            |_, _, cx| open_settings(cx),
+        ));
+
+        h_flex()
+            .w_full()
+            .h(px(TOP_BAR_HEIGHT))
+            .px_3p5()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(left)
+            .child(actions)
+            .into_any_element()
+    }
+
+    /// Clipboard tab content inside the inset white card: search bar, app filter
+    /// chips, left typographic timeline rail, and virtualized history list.
+    fn render_clipboard_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .size_full()
+            .children(self.settings.show_search.then(|| {
+                h_flex()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(gpui::black().opacity(0.06))
+                    .child(div().pl_1().text_color(gpui::rgb(tabs::INK_SUBTLE)).child(
+                        gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Search).xsmall(),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(Input::new(&self.input).appearance(false)),
+                    )
+                    .into_any_element()
+            }))
+            .children(self.render_app_filter(cx))
+            .child(
+                h_flex()
+                    .id("history-list-with-timeline")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                        if !*hovered
+                            && !this.timeline_interaction.is_scrubbing()
+                            && this.timeline_interaction.clear_hover()
+                        {
+                            cx.notify();
+                        }
+                    }))
+                    .child(timeline::timeline_rail(
+                        self.timeline.clone(),
+                        self.scroll_handle.clone(),
+                        self.timeline_interaction.clone(),
+                        self.list.entity_id(),
+                        cx.entity_id(),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .pl_1()
+                            .pr_2()
+                            .child(List::new(&self.list)),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The panel hugs its content: an empty history is a small card, a full
-        // one grows up to the configured height.
-        let desired = self.desired_size();
-        let current = window.viewport_size();
-        if std::env::var("MANIS_POCKET_SIZE_LOG").is_ok() {
-            eprintln!(
-                "[size] current={:.0}x{:.0} desired={:.0}x{:.0} preview={} rows={}",
-                current.width.as_f32(),
-                current.height.as_f32(),
-                desired.width.as_f32(),
-                desired.height.as_f32(),
-                self.preview_open,
-                self.visible_rows()
-            );
-        }
-        if (current.height.as_f32() - desired.height.as_f32()).abs() > 0.5
-            || (current.width.as_f32() - desired.width.as_f32()).abs() > 0.5
-        {
-            window.resize(desired);
+        // The floating popup hugs its content up to `window_height`; standalone
+        // hub windows stay user-resizable.
+        if self.mode == PanelMode::Popup {
+            let desired = self.desired_size();
+            let current = window.viewport_size();
+            if std::env::var("MANIS_POCKET_SIZE_LOG").is_ok() {
+                eprintln!(
+                    "[size] current={:.0}x{:.0} desired={:.0}x{:.0} preview={} rows={}",
+                    current.width.as_f32(),
+                    current.height.as_f32(),
+                    desired.width.as_f32(),
+                    desired.height.as_f32(),
+                    self.preview_open,
+                    self.visible_rows()
+                );
+            }
+            if (current.height.as_f32() - desired.height.as_f32()).abs() > 0.5
+                || (current.width.as_f32() - desired.width.as_f32()).abs() > 0.5
+            {
+                window.resize(desired);
+            }
         }
 
         // Reading the list here used to abort: a key press notifies the list,
@@ -1126,10 +1285,72 @@ impl Render for HistoryPanel {
             .updater
             .as_ref()
             .and_then(|store| updater::header_update_pill(store, cx));
-        let show_header =
-            self.settings.show_search || self.settings.show_title || update_pill.is_some();
+        let is_popup = self.mode == PanelMode::Popup;
+        let show_preview = self.preview_open && self.active_tab == PanelTab::Clipboard;
 
-        div()
+        let active_card_body = match self.active_tab {
+            PanelTab::Clipboard => self.render_clipboard_card(cx),
+            PanelTab::Chat => tabs::render_chat_tab(&self.device_snapshot, self.mode, cx),
+            PanelTab::Shares => tabs::render_shares_tab(&self.device_snapshot, &self.settings),
+            PanelTab::Devices => {
+                tabs::render_devices_tab(&self.device_snapshot, &self.settings, cx)
+            }
+        };
+
+        let mut shell = div()
+            .v_flex()
+            .size_full()
+            .bg(gpui::white())
+            .overflow_hidden()
+            .text_color(gpui::rgb(tabs::INK_PRIMARY));
+        if is_popup {
+            shell = shell
+                .corner_radii(gpui::Corners::all(px(10.0)))
+                .border_1()
+                .border_color(gpui::black().opacity(0.08))
+                .shadow_lg();
+        }
+
+        let main_column = v_flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .child(
+                v_flex()
+                    .w_full()
+                    .bg(gpui::rgb(tabs::HEADER_STRIP_BG))
+                    .border_b_1()
+                    .border_color(gpui::black().opacity(0.06))
+                    .child(self.render_top_bar(update_pill, cx))
+                    .child(tabs::render_tab_bar(
+                        self.active_tab,
+                        count,
+                        self.device_snapshot.badge_count(),
+                        self.device_snapshot.pending.len(),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .bg(gpui::white())
+                    .overflow_hidden()
+                    .child(active_card_body),
+            )
+            .children(self.settings.show_footer.then(|| {
+                tabs::render_minimal_footer(
+                    self.active_tab,
+                    count,
+                    checked,
+                    &self.device_snapshot,
+                    self.settings.sync_enabled,
+                    cx,
+                )
+            }));
+
+        let mut root = div()
             .relative()
             .flex()
             .size_full()
@@ -1139,26 +1360,34 @@ impl Render for HistoryPanel {
             // capture phase runs from the root down, ahead of the input.
             .capture_action(cx.listener(
                 |this, _: &gpui_kit::component::input::MoveUp, window, cx| {
-                    this.move_selection(-1, window, cx);
-                    cx.stop_propagation();
+                    if this.active_tab == PanelTab::Clipboard {
+                        this.move_selection(-1, window, cx);
+                        cx.stop_propagation();
+                    }
                 },
             ))
             .capture_action(cx.listener(
                 |this, _: &gpui_kit::component::input::MoveDown, window, cx| {
-                    this.move_selection(1, window, cx);
-                    cx.stop_propagation();
+                    if this.active_tab == PanelTab::Clipboard {
+                        this.move_selection(1, window, cx);
+                        cx.stop_propagation();
+                    }
                 },
             ))
             .capture_action(cx.listener(
                 |this, _: &gpui_kit::component::input::MovePageUp, window, cx| {
-                    this.move_selection(-8, window, cx);
-                    cx.stop_propagation();
+                    if this.active_tab == PanelTab::Clipboard {
+                        this.move_selection(-8, window, cx);
+                        cx.stop_propagation();
+                    }
                 },
             ))
             .capture_action(cx.listener(
                 |this, _: &gpui_kit::component::input::MovePageDown, window, cx| {
-                    this.move_selection(8, window, cx);
-                    cx.stop_propagation();
+                    if this.active_tab == PanelTab::Clipboard {
+                        this.move_selection(8, window, cx);
+                        cx.stop_propagation();
+                    }
                 },
             ))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -1175,152 +1404,78 @@ impl Render for HistoryPanel {
                         modifiers.platform,
                     );
                 }
+                if modifiers.platform
+                    && let Some(tab) = PanelTab::from_shortcut_key(key)
+                {
+                    this.set_active_tab(tab, window, cx);
+                    return;
+                }
                 if key == "escape" {
-                    window.remove_window();
-                } else if key == "down" {
-                    this.move_selection(1, window, cx);
-                } else if key == "up" {
-                    this.move_selection(-1, window, cx);
-                } else if key == "pageup" {
-                    this.move_selection(-8, window, cx);
-                } else if key == "pagedown" {
-                    this.move_selection(8, window, cx);
-                } else if key == "home" {
-                    this.move_selection(isize::MIN / 2, window, cx);
-                } else if key == "end" {
-                    this.move_selection(isize::MAX / 2, window, cx);
-                } else if key == "enter" {
-                    this.confirm_selection(window, cx);
-                } else if modifiers.alt && key == "p" {
-                    // ⌥P toggles the pin (`KeyboardShortcuts_pin` = option + P).
-                    this.toggle_pin_selected(cx);
-                } else if modifiers.control && key == "space" {
-                    // ⌃Space toggles the preview (`KeyboardShortcuts_togglePreview`).
-                    this.toggle_preview(cx);
+                    if this.mode == PanelMode::Popup {
+                        window.remove_window();
+                    }
                 } else if modifiers.platform && key == "," {
                     open_settings(cx);
                 } else if modifiers.platform && key == "q" {
                     cx.quit();
-                } else if modifiers.alt && (key == "backspace" || key == "delete") {
-                    // ⌥⌫ deletes (`KeyboardShortcuts_delete` = option + delete).
-                    this.delete_selected(cx);
+                } else if this.active_tab == PanelTab::Clipboard {
+                    if key == "down" {
+                        this.move_selection(1, window, cx);
+                    } else if key == "up" {
+                        this.move_selection(-1, window, cx);
+                    } else if key == "pageup" {
+                        this.move_selection(-8, window, cx);
+                    } else if key == "pagedown" {
+                        this.move_selection(8, window, cx);
+                    } else if key == "home" {
+                        this.move_selection(isize::MIN / 2, window, cx);
+                    } else if key == "end" {
+                        this.move_selection(isize::MAX / 2, window, cx);
+                    } else if key == "enter" {
+                        this.confirm_selection(window, cx);
+                    } else if modifiers.alt && key == "p" {
+                        // ⌥P toggles the pin (`KeyboardShortcuts_pin` = option + P).
+                        this.toggle_pin_selected(cx);
+                    } else if modifiers.control && key == "space" {
+                        // ⌃Space toggles the preview (`KeyboardShortcuts_togglePreview`).
+                        this.toggle_preview(cx);
+                    } else if modifiers.alt && (key == "backspace" || key == "delete") {
+                        // ⌥⌫ deletes (`KeyboardShortcuts_delete` = option + delete).
+                        this.delete_selected(cx);
+                    }
                 }
-            }))
+            }));
+
+        if is_popup {
             // Room for the card's shadow; the window itself is transparent so
             // the rounded corners actually show the desktop behind them.
-            .p_2()
-            .child(
-                div()
-                    .v_flex()
+            root = root.p_2();
+        }
+
+        root.child(
+            shell.child(
+                h_flex()
                     .size_full()
-                    .corner_radii(gpui::Corners::all(px(9.0)))
-                    .bg(gpui::white())
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .text_color(gpui::black())
-                    // The preview is a *right-hand column*, so the card splits
-                    // horizontally: the list column keeps the search box, the
-                    // rows, the footer and the status line.
-                    .child(
-                        h_flex()
-                            .size_full()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .h_full()
-                                    .children(show_header.then(|| {
-                                        let mut header = h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .px_3()
-                                            .pt_2p5()
-                                            .pb_2();
-                                        if !self.settings.show_search {
-                                            header = if self.settings.show_title {
-                                                header.justify_between()
-                                            } else {
-                                                header.justify_end()
-                                            };
-                                        }
-                                        header
-                                            .children(self.settings.show_title.then(|| {
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .flex_shrink_0()
-                                                    .child(SharedString::from("Manis Pocket"))
-                                            }))
-                                            .children(self.settings.show_search.then(|| {
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(gpui::rgb(0xF2F2F4))
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .child(
-                                                        Input::new(&self.input).appearance(false),
-                                                    )
-                                            }))
-                                            .children(update_pill)
-                                            .into_any_element()
-                                    }))
-                                    .children(self.render_app_filter(cx))
-                                    .child(
-                                        h_flex()
-                                            .id("history-list-with-timeline")
-                                            .flex_1()
-                                            .min_h(px(0.0))
-                                            .on_hover(cx.listener(
-                                                |this, hovered: &bool, _window, cx| {
-                                                    if !*hovered
-                                                        && !this.timeline_interaction.is_scrubbing()
-                                                        && this.timeline_interaction.clear_hover()
-                                                    {
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            ))
-                                            .child(timeline::timeline_rail(
-                                                self.timeline.clone(),
-                                                self.scroll_handle.clone(),
-                                                self.timeline_interaction.clone(),
-                                                self.list.entity_id(),
-                                                cx.entity_id(),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .h_full()
-                                                    .pl_1()
-                                                    .pr_2()
-                                                    .child(List::new(&self.list)),
-                                            ),
-                                    )
-                                    .children(
-                                        self.settings.show_footer.then(|| self.render_footer(cx)),
-                                    )
-                                    .children(self.settings.show_footer.then(|| {
-                                        div()
-                                            .px_3()
-                                            .py_2()
-                                            .border_t_1()
-                                            .border_color(gpui::black().opacity(0.08))
-                                            .text_xs()
-                                            .text_color(gpui::black().opacity(0.45))
-                                            .child(SharedString::from(if checked > 0 {
-                                                format!("已选 {checked} 项 · 回车按顺序粘贴 · esc 关闭")
-                                            } else {
-                                                format!("{count} 条 · 上下选择 · 回车复制 · ⌘ 点击多选 · esc 关闭")
-                                            }))
-                                            .into_any_element()
-                                    })),
-                            )
-                            .children(self.preview_open.then(|| self.render_preview(cx))),
-                    ),
-            )
+                    .child(main_column)
+                    .children(show_preview.then(|| self.render_preview(cx))),
+            ),
+        )
     }
+}
+
+/// Reads paired peers from SQLite and combines them with live mDNS / pairing state.
+fn load_device_snapshot(history: &HistoryManager) -> tabs::DeviceSnapshot {
+    let paired = history
+        .get_paired_peers()
+        .iter()
+        .filter_map(|line| peers::PairedPeer::from_json(line))
+        .collect();
+    tabs::DeviceSnapshot::from_parts(
+        paired,
+        sync_runtime::discovered_peers(),
+        sync_runtime::pending_pairings(),
+        sync_runtime::status(),
+    )
 }
 
 /// Maps the `searchMode` setting onto the core's search mode.

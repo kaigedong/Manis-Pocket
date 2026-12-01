@@ -12,17 +12,19 @@ pub(crate) const ROW_THUMB_HEIGHT: f32 = 22.0;
 pub(crate) const ROW_PITCH: f32 = 30.0;
 /// Height of the application filter bar.
 pub(crate) const APP_FILTER_HEIGHT: f32 = 28.0;
-/// Height of the status line under the footer.
-pub(crate) const STATUS_HEIGHT: f32 = 30.0;
 pub(crate) const ROW_CORNER: f32 = 4.0;
 pub(crate) const ICON_SIZE: f32 = 15.0;
 /// Selection is the system accent at 80% (`ListItemView.swift:115`); GPUI has no
 /// system-accent API, so this is the default macOS blue.
 pub(crate) const SELECTION_ACCENT: u32 = 0x0A84FF;
-/// Measured chrome around the list: the search row and the footer.
-pub(crate) const HEADER_HEIGHT: f32 = 44.0;
-/// The separator plus three rows (settings, about, quit).
-pub(crate) const FOOTER_HEIGHT: f32 = 74.0;
+/// Height of the top brand/action bar in the tabbed popup shell.
+pub(crate) const TOP_BAR_HEIGHT: f32 = 42.0;
+/// Height of the segmented pill tab bar.
+pub(crate) const TAB_BAR_HEIGHT: f32 = 38.0;
+/// Height of the search bar embedded at the top of the clipboard card.
+pub(crate) const SEARCH_BAR_HEIGHT: f32 = 38.0;
+/// Height of the single-row footer bar at the bottom of the shell.
+pub(crate) const FOOTER_HEIGHT: f32 = 34.0;
 
 /// Character budget standing in for `truncationMode(.middle)`.
 pub(crate) const TITLE_BUDGET: usize = 28;

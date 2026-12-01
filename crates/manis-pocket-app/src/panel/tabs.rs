@@ -1,0 +1,923 @@
+//! Tabbed hub shell and non-clipboard tabs (`对话`, `共享`, `设备`).
+//!
+//! Styled in a clean light macOS inset-grouped language: `#F3F3F5` outer shell,
+//! compact top brand/action bar, segmented white-pill tabs, and white rounded
+//! content cards with subtle dividers and signal indicators.
+
+use std::sync::{Arc, OnceLock};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, Sizable};
+
+use crate::gpui::{
+    self, AnyElement, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use crate::panel::HistoryPanel;
+use crate::peers::PairedPeer;
+use crate::settings::Settings;
+use crate::sync_runtime::{DiscoveredPeer, PendingPairing, SyncStatus};
+use crate::{h_flex, icons, open_settings_pane, settings_ui, v_flex};
+
+/// Surface & ink palette shared across the tabbed popup shell.
+pub(crate) const HEADER_STRIP_BG: u32 = 0xF6F6F8;
+pub(crate) const INK_PRIMARY: u32 = 0x1D1D1F;
+pub(crate) const INK_MUTED: u32 = 0x6E6E73;
+pub(crate) const INK_SUBTLE: u32 = 0x8E8E93;
+pub(crate) const ACCENT_BLUE: u32 = 0x0A84FF;
+pub(crate) const ONLINE_GREEN: u32 = 0x24A148;
+
+/// Top-level tabs shown in the segmented pill bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PanelTab {
+    #[default]
+    Clipboard,
+    Chat,
+    Shares,
+    Devices,
+}
+
+impl PanelTab {
+    pub(crate) const ALL: [Self; 4] = [Self::Clipboard, Self::Chat, Self::Shares, Self::Devices];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Clipboard => "剪贴板",
+            Self::Chat => "对话",
+            Self::Shares => "共享",
+            Self::Devices => "设备",
+        }
+    }
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Clipboard => "tab-clipboard",
+            Self::Chat => "tab-chat",
+            Self::Shares => "tab-shares",
+            Self::Devices => "tab-devices",
+        }
+    }
+
+    /// Maps `⌘1`..`⌘4` onto the corresponding tab.
+    pub(crate) fn from_shortcut_key(key: &str) -> Option<Self> {
+        match key {
+            "1" => Some(Self::Clipboard),
+            "2" => Some(Self::Chat),
+            "3" => Some(Self::Shares),
+            "4" => Some(Self::Devices),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the panel is running as an auto-dismissing menu-bar popup or a
+/// persistent, resizable standalone hub window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PanelMode {
+    #[default]
+    Popup,
+    Standalone,
+}
+
+/// Snapshot of live sync/device state rendered by the `设备`, `对话`, and `共享` tabs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeviceSnapshot {
+    pub(crate) paired: Vec<PairedPeer>,
+    pub(crate) discovered_unpaired: Vec<DiscoveredPeer>,
+    pub(crate) pending: Vec<PendingPairing>,
+    pub(crate) status: SyncStatus,
+}
+
+impl DeviceSnapshot {
+    /// Assembles a deduplicated snapshot from paired records and live mDNS state.
+    pub(crate) fn from_parts(
+        paired: Vec<PairedPeer>,
+        discovered: Vec<DiscoveredPeer>,
+        pending: Vec<PendingPairing>,
+        status: SyncStatus,
+    ) -> Self {
+        let discovered_unpaired = discovered
+            .into_iter()
+            .filter(|peer| !paired.iter().any(|known| known.peer_id == peer.peer_id))
+            .collect();
+        Self {
+            paired,
+            discovered_unpaired,
+            pending,
+            status,
+        }
+    }
+
+    /// Number of currently online paired peers.
+    pub(crate) fn online_count(&self) -> usize {
+        self.paired.iter().filter(|peer| peer.is_online).count()
+    }
+
+    /// Total actionable count shown as a quiet badge on the `设备` tab.
+    pub(crate) fn badge_count(&self) -> usize {
+        self.paired.len() + self.discovered_unpaired.len()
+    }
+}
+
+/// Decodes and caches the embedded Manis Pocket brand mark once for the header.
+pub(crate) fn brand_icon() -> Option<Arc<gpui_kit::RenderImage>> {
+    static BRAND: OnceLock<Option<Arc<gpui_kit::RenderImage>>> = OnceLock::new();
+    BRAND
+        .get_or_init(|| {
+            let bytes = include_bytes!("../../assets/tray/tray-manispocket.png");
+            icons::png_to_render_image(bytes, 44).map(|(render, _, _)| render)
+        })
+        .clone()
+}
+
+/// Small 3-bar signal strength glyph matching the compact `magpie` list rows.
+pub(crate) fn signal_bars(active_bars: u8) -> AnyElement {
+    let heights = [4.0_f32, 7.0, 10.0];
+    let mut row = h_flex().items_end().gap(px(2.0)).h(px(11.0));
+    for (idx, h) in heights.into_iter().enumerate() {
+        let lit = (idx as u8) < active_bars;
+        row = row.child(div().w(px(2.5)).h(px(h)).rounded(px(1.0)).bg(if lit {
+            gpui::rgb(INK_PRIMARY).opacity(0.85)
+        } else {
+            gpui::rgb(INK_SUBTLE).opacity(0.30)
+        }));
+    }
+    row.into_any_element()
+}
+
+/// Subtle square icon button for the top-right header toolbar (`↻`, `↗`, `⚙`).
+pub(crate) fn header_icon_button(
+    id: &'static str,
+    icon: IconName,
+    tooltip: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_color(gpui::rgb(INK_MUTED))
+        .hover(|style| {
+            style
+                .bg(gpui::black().opacity(0.06))
+                .text_color(gpui::rgb(INK_PRIMARY))
+        })
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
+        })
+        .child(Icon::new(icon).small())
+        .on_click(on_click)
+        .into_any_element()
+}
+
+/// Renders the 4-tab segmented pill bar (`剪贴板` / `对话` / `共享` / `设备`).
+pub(crate) fn render_tab_bar(
+    active_tab: PanelTab,
+    clipboard_count: usize,
+    devices_badge: usize,
+    pending_count: usize,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
+    let mut bar = h_flex().w_full().px_3().pb_2().gap_1();
+    for tab in PanelTab::ALL {
+        let selected = tab == active_tab;
+        let count_text: Option<String> = match tab {
+            PanelTab::Clipboard if clipboard_count > 0 => Some(clipboard_count.to_string()),
+            PanelTab::Devices if devices_badge > 0 => Some(devices_badge.to_string()),
+            _ => None,
+        };
+        let has_alert = tab == PanelTab::Devices && pending_count > 0;
+
+        let mut pill = h_flex()
+            .id(tab.id())
+            .flex_1()
+            .h(px(30.0))
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .child(div().child(tab.label()));
+
+        if let Some(count) = count_text {
+            pill = pill.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(gpui::rgb(INK_SUBTLE))
+                    .child(SharedString::from(count)),
+            );
+        }
+        if has_alert {
+            pill = pill.child(
+                div()
+                    .size(px(6.0))
+                    .rounded(px(3.0))
+                    .bg(gpui::rgb(ACCENT_BLUE)),
+            );
+        }
+
+        pill = if selected {
+            pill.bg(gpui::white())
+                .text_color(gpui::rgb(INK_PRIMARY))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .border_1()
+                .border_color(gpui::black().opacity(0.06))
+                .shadow_xs()
+        } else {
+            pill.text_color(gpui::rgb(INK_MUTED))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .hover(|style| {
+                    style
+                        .bg(gpui::black().opacity(0.04))
+                        .text_color(gpui::rgb(INK_PRIMARY))
+                })
+        };
+
+        bar = bar.child(pill.on_click(cx.listener(move |this, _, window, cx| {
+            this.set_active_tab(tab, window, cx);
+        })));
+    }
+    bar.into_any_element()
+}
+
+/// Renders the `设备` tab with live paired devices, discovered LAN peers, and
+/// pending pairing requests in the inset-grouped `magpie` list style.
+pub(crate) fn render_devices_tab(
+    snapshot: &DeviceSnapshot,
+    settings: &Settings,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
+    let mut content = v_flex().size_full().overflow_hidden();
+
+    // 1. Pending pairing requests (actionable inline).
+    for request in &snapshot.pending {
+        let accept_id = request.peer_id.clone();
+        let accept_pin = request.pin.clone();
+        let reject_id = request.peer_id.clone();
+        let title = if request.display_name.trim().is_empty() {
+            crate::peers::short_peer_id(&request.peer_id)
+        } else {
+            request.display_name.clone()
+        };
+        content = content.child(
+            h_flex()
+                .w_full()
+                .px_3p5()
+                .py_2p5()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.06))
+                .border_b_1()
+                .border_color(gpui::black().opacity(0.06))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(INK_PRIMARY))
+                                .child(SharedString::from(format!("配对请求 · {title}"))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(gpui::rgb(INK_MUTED))
+                                .child(SharedString::from(format!("验证码：{}", request.pin))),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "pair-accept-{}",
+                                    request.peer_id
+                                )))
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .bg(gpui::rgb(ACCENT_BLUE))
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(gpui::white())
+                                .cursor_pointer()
+                                .child("接受")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.accept_pairing(accept_id.clone(), accept_pin.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "pair-reject-{}",
+                                    request.peer_id
+                                )))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .bg(gpui::black().opacity(0.06))
+                                .text_size(px(11.5))
+                                .text_color(gpui::rgb(INK_PRIMARY))
+                                .cursor_pointer()
+                                .child("拒绝")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reject_pairing(reject_id.clone(), cx);
+                                })),
+                        ),
+                ),
+        );
+    }
+
+    // 2. Local device identity & sync engine status row.
+    let local_status = if !settings.sync_enabled {
+        "同步未开启".to_string()
+    } else if let Some(err) = &snapshot.status.last_error {
+        format!("异常 · {err}")
+    } else if snapshot.status.listening.is_some() {
+        format!(
+            "本机在线 · 已发现 {} 台",
+            snapshot.discovered_unpaired.len()
+        )
+    } else {
+        "正在启动同步…".to_string()
+    };
+    let local_bars = if settings.sync_enabled && snapshot.status.listening.is_some() {
+        3
+    } else {
+        0
+    };
+    content = content.child(inset_row(
+        "device-local-self",
+        IconName::Laptop,
+        &settings.sync_device_name,
+        &local_status,
+        Some(local_bars),
+        true,
+        move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
+    ));
+
+    // 3. Paired devices.
+    if !snapshot.paired.is_empty() {
+        content = content.child(section_label("已配对设备"));
+        for peer in &snapshot.paired {
+            let label = peer.label();
+            let detail = peer.detail();
+            let bars = if peer.is_online { 3 } else { 0 };
+            content = content.child(inset_row(
+                SharedString::from(format!("paired-peer-{}", peer.peer_id)),
+                IconName::Monitor,
+                &label,
+                &detail,
+                Some(bars),
+                true,
+                move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
+            ));
+        }
+    }
+
+    // 4. Discovered unpaired devices on LAN.
+    if !snapshot.discovered_unpaired.is_empty() {
+        content = content.child(section_label("附近发现"));
+        for peer in &snapshot.discovered_unpaired {
+            let peer_id = peer.peer_id.clone();
+            let title = if peer.display_name.trim().is_empty() {
+                crate::peers::short_peer_id(&peer.peer_id)
+            } else {
+                peer.display_name.clone()
+            };
+            content = content.child(
+                h_flex()
+                    .w_full()
+                    .px_3p5()
+                    .py_2p5()
+                    .gap_2p5()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(gpui::black().opacity(0.06))
+                    .hover(|style| style.bg(gpui::black().opacity(0.025)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.0))
+                            .rounded(px(6.0))
+                            .bg(gpui::rgb(ACCENT_BLUE).opacity(0.10))
+                            .text_color(gpui::rgb(ACCENT_BLUE))
+                            .child(Icon::new(IconName::Wifi).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(gpui::rgb(INK_PRIMARY))
+                            .child(SharedString::from(title)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(gpui::rgb(INK_SUBTLE))
+                            .child(SharedString::from(crate::peers::short_peer_id(
+                                &peer.peer_id,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "discover-pair-{}",
+                                peer.peer_id
+                            )))
+                            .px_2p5()
+                            .py_0p5()
+                            .rounded(px(6.0))
+                            .bg(gpui::rgb(ACCENT_BLUE))
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(gpui::white())
+                            .cursor_pointer()
+                            .child("配对")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_pairing(peer_id.clone(), cx);
+                            })),
+                    ),
+            );
+        }
+    }
+
+    // 5. Helpful action row when no remote devices are paired yet.
+    if snapshot.paired.is_empty() && snapshot.discovered_unpaired.is_empty() {
+        let hint = if settings.sync_enabled {
+            "同一局域网下开启同步的设备会自动出现在这里，也可在设置里手动输入地址直连。"
+        } else {
+            "开启多设备同步后，即可自动发现局域网终端并配对，后续用于群聊、文件共享与键鼠协同。"
+        };
+        let cta = if settings.sync_enabled {
+            "打开同步设置"
+        } else {
+            "去开启设备同步"
+        };
+        content = content.child(empty_guidance_block(
+            IconName::Users,
+            if settings.sync_enabled {
+                "正在发现附近设备"
+            } else {
+                "尚未连接其他终端"
+            },
+            hint,
+            cta,
+            move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
+        ));
+    }
+
+    content.into_any_element()
+}
+
+/// Renders the `对话` tab (Phase 2 preview + quick jump to paired devices).
+pub(crate) fn render_chat_tab(
+    snapshot: &DeviceSnapshot,
+    mode: PanelMode,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
+    let mut content = v_flex().size_full().overflow_hidden();
+
+    content = content
+        .child(roadmap_row(
+            "chat-cap-msg",
+            IconName::MessageSquare,
+            "多终端私聊与群聊",
+            "文字、图片与好友/自用设备分组隔离",
+            "Phase 2",
+        ))
+        .child(roadmap_row(
+            "chat-cap-copy",
+            IconName::FolderOpen,
+            "文件直传副本",
+            "局域网流式传输，突破 20 MiB 限制",
+            "Phase 2",
+        ))
+        .child(roadmap_row(
+            "chat-cap-share",
+            IconName::FolderSync,
+            "免下载网络共享",
+            "发进对话直接播放或挂载读写",
+            "Phase 3",
+        ));
+
+    let online = snapshot.online_count();
+    let subtitle = if online > 0 {
+        format!("当前有 {online} 台已配对设备在线，Phase 2 接入后可直接在此发起群聊与传文件。")
+    } else if mode == PanelMode::Popup {
+        "点右上角 ↗ 可展开独立常驻协同窗；也可先到「设备」页配对常用终端。".to_string()
+    } else {
+        "当前处于独立常驻协同窗，后续多终端群聊与拖拽传文件将直接在这里完成。".to_string()
+    };
+
+    content = content.child(
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .py_5()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(gpui::rgb(INK_MUTED))
+                    .child(SharedString::from(subtitle)),
+            )
+            .child(
+                div()
+                    .id("chat-goto-devices")
+                    .px_3()
+                    .py_1()
+                    .rounded(px(7.0))
+                    .bg(gpui::black().opacity(0.05))
+                    .hover(|style| style.bg(gpui::black().opacity(0.09)))
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(gpui::rgb(INK_PRIMARY))
+                    .cursor_pointer()
+                    .child("查看已连接设备")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_active_tab(PanelTab::Devices, window, cx);
+                    })),
+            ),
+    );
+
+    content.into_any_element()
+}
+
+/// Renders the `共享` tab (file sharing, KVM, and remote display roadmap +
+/// current sync/network readiness).
+pub(crate) fn render_shares_tab(snapshot: &DeviceSnapshot, settings: &Settings) -> AnyElement {
+    let mut content = v_flex().size_full().overflow_hidden();
+
+    let status_text = if settings.sync_enabled && snapshot.status.listening.is_some() {
+        format!("已就绪 · 在线 {} 台", snapshot.online_count())
+    } else if settings.sync_enabled {
+        "同步启动中".to_string()
+    } else {
+        "请先开启同步".to_string()
+    };
+    let bars = if settings.sync_enabled && snapshot.status.listening.is_some() {
+        if snapshot.online_count() > 0 { 3 } else { 2 }
+    } else {
+        0
+    };
+
+    content = content
+        .child(inset_row(
+            "share-network-status",
+            IconName::Wifi,
+            "局域网协同通道",
+            &status_text,
+            Some(bars),
+            true,
+            move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
+        ))
+        .child(section_label("共享能力规划"))
+        .child(roadmap_row(
+            "share-cap-files",
+            IconName::FolderSync,
+            "文件网络共享（免下载）",
+            "HTTP Range 直播 · WebDAV 只读/读写挂载",
+            "Phase 3",
+        ))
+        .child(roadmap_row(
+            "share-cap-kvm",
+            IconName::Keyboard,
+            "键鼠共享（KVM）",
+            "集成 lan-mouse · Mac / Wayland 跨屏切换",
+            "Phase 4",
+        ))
+        .child(roadmap_row(
+            "share-cap-screen",
+            IconName::Monitor,
+            "屏幕共享 / 远程控制",
+            "桥接 RustDesk / Sunshine · 免密一键直连",
+            "Phase 4",
+        ));
+
+    content.into_any_element()
+}
+
+/// Renders the single-row minimal footer matching the `magpie` bottom bar.
+pub(crate) fn render_minimal_footer(
+    active_tab: PanelTab,
+    visible_count: usize,
+    checked_count: usize,
+    snapshot: &DeviceSnapshot,
+    sync_enabled: bool,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
+    let status_label = if active_tab == PanelTab::Clipboard && checked_count > 0 {
+        format!("已选 {checked_count} 项 · 回车按顺序粘贴")
+    } else if sync_enabled {
+        let online = snapshot.online_count();
+        if online > 0 {
+            format!("在线 {online} 台 · ⌘1-4 切页")
+        } else {
+            format!("{visible_count} 条记录 · 等待设备连接")
+        }
+    } else {
+        format!("{visible_count} 条记录 · ⌘1-4 切页")
+    };
+
+    let dot_color = if sync_enabled && snapshot.online_count() > 0 {
+        gpui::rgb(ONLINE_GREEN)
+    } else {
+        gpui::rgb(INK_SUBTLE).opacity(0.45)
+    };
+
+    h_flex()
+        .w_full()
+        .h(px(34.0))
+        .px_3()
+        .bg(gpui::rgb(HEADER_STRIP_BG))
+        .items_center()
+        .justify_between()
+        .border_t_1()
+        .border_color(gpui::black().opacity(0.06))
+        .text_size(px(12.0))
+        .text_color(gpui::rgb(INK_MUTED))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(6.0)).rounded(px(3.0)).bg(dot_color))
+                .child(div().child(SharedString::from(status_label))),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .id("footer-about")
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(gpui::rgb(INK_PRIMARY)))
+                        .child("关于")
+                        .on_click(cx.listener(|_, _, _, cx| crate::open_about(cx))),
+                )
+                .child(
+                    div()
+                        .id("footer-quit")
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(gpui::rgb(INK_PRIMARY)))
+                        .child("退出")
+                        .on_click(cx.listener(|_, _, _, cx| cx.quit())),
+                ),
+        )
+        .into_any_element()
+}
+
+fn section_label(title: &'static str) -> AnyElement {
+    div()
+        .w_full()
+        .px_3p5()
+        .pt_2p5()
+        .pb_1()
+        .text_size(px(11.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(gpui::rgb(INK_SUBTLE))
+        .child(title)
+        .into_any_element()
+}
+
+fn inset_row(
+    id: impl Into<gpui::ElementId>,
+    icon: IconName,
+    title: &str,
+    right_detail: &str,
+    bars: Option<u8>,
+    show_chevron: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let mut row = h_flex()
+        .id(id)
+        .w_full()
+        .px_3p5()
+        .py_2p5()
+        .gap_2p5()
+        .items_center()
+        .border_b_1()
+        .border_color(gpui::black().opacity(0.06))
+        .cursor_pointer()
+        .hover(|style| style.bg(gpui::black().opacity(0.03)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24.0))
+                .rounded(px(6.0))
+                .bg(gpui::black().opacity(0.04))
+                .text_color(gpui::rgb(INK_PRIMARY))
+                .child(Icon::new(icon).xsmall()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui::rgb(INK_PRIMARY))
+                .child(SharedString::from(title.to_string())),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(gpui::rgb(INK_SUBTLE))
+                .child(SharedString::from(right_detail.to_string())),
+        );
+
+    if let Some(level) = bars {
+        row = row.child(signal_bars(level));
+    }
+    if show_chevron {
+        row = row.child(
+            div()
+                .text_color(gpui::rgb(INK_SUBTLE).opacity(0.75))
+                .child(Icon::new(IconName::ChevronRight).xsmall()),
+        );
+    }
+
+    row.on_click(on_click).into_any_element()
+}
+
+fn roadmap_row(
+    id: &'static str,
+    icon: IconName,
+    title: &'static str,
+    subtitle: &'static str,
+    phase: &'static str,
+) -> AnyElement {
+    h_flex()
+        .id(id)
+        .w_full()
+        .px_3p5()
+        .py_2p5()
+        .gap_2p5()
+        .items_center()
+        .border_b_1()
+        .border_color(gpui::black().opacity(0.06))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24.0))
+                .rounded(px(6.0))
+                .bg(gpui::black().opacity(0.04))
+                .text_color(gpui::rgb(INK_MUTED))
+                .child(Icon::new(icon).xsmall()),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(gpui::rgb(INK_PRIMARY))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(gpui::rgb(INK_SUBTLE))
+                        .child(subtitle),
+                ),
+        )
+        .child(
+            div()
+                .px_2()
+                .py_0p5()
+                .rounded(px(5.0))
+                .bg(gpui::black().opacity(0.045))
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui::rgb(INK_MUTED))
+                .child(phase),
+        )
+        .into_any_element()
+}
+
+fn empty_guidance_block(
+    icon: IconName,
+    title: &'static str,
+    body: &'static str,
+    button_label: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .px_6()
+        .py_6()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(34.0))
+                .rounded(px(9.0))
+                .bg(gpui::black().opacity(0.04))
+                .text_color(gpui::rgb(INK_MUTED))
+                .child(Icon::new(icon).small()),
+        )
+        .child(
+            div()
+                .text_size(px(13.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(gpui::rgb(INK_PRIMARY))
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(gpui::rgb(INK_MUTED))
+                .child(body),
+        )
+        .child(
+            div()
+                .id("devices-empty-cta")
+                .mt_1()
+                .px_3()
+                .py_1()
+                .rounded(px(7.0))
+                .bg(gpui::rgb(ACCENT_BLUE))
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui::white())
+                .cursor_pointer()
+                .child(button_label)
+                .on_click(on_click),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_map_to_the_four_tabs() {
+        assert_eq!(PanelTab::from_shortcut_key("1"), Some(PanelTab::Clipboard));
+        assert_eq!(PanelTab::from_shortcut_key("2"), Some(PanelTab::Chat));
+        assert_eq!(PanelTab::from_shortcut_key("3"), Some(PanelTab::Shares));
+        assert_eq!(PanelTab::from_shortcut_key("4"), Some(PanelTab::Devices));
+        assert_eq!(PanelTab::from_shortcut_key("5"), None);
+    }
+
+    #[test]
+    fn device_snapshot_filters_already_paired_peers_out_of_discovered() {
+        let paired = vec![
+            PairedPeer {
+                peer_id: "peer-1".into(),
+                display_name: "Mac mini".into(),
+                is_online: true,
+            },
+            PairedPeer {
+                peer_id: "peer-2".into(),
+                display_name: "Omarchy2".into(),
+                is_online: false,
+            },
+        ];
+        let discovered = vec![
+            DiscoveredPeer {
+                peer_id: "peer-1".into(),
+                display_name: "Mac mini".into(),
+                is_connected: true,
+            },
+            DiscoveredPeer {
+                peer_id: "peer-3".into(),
+                display_name: "Studio".into(),
+                is_connected: false,
+            },
+        ];
+
+        let snap =
+            DeviceSnapshot::from_parts(paired, discovered, Vec::new(), SyncStatus::default());
+        assert_eq!(snap.online_count(), 1);
+        assert_eq!(snap.discovered_unpaired.len(), 1);
+        assert_eq!(snap.discovered_unpaired[0].peer_id, "peer-3");
+        assert_eq!(snap.badge_count(), 3);
+    }
+}

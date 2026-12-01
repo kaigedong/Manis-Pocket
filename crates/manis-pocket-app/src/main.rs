@@ -372,6 +372,8 @@ static PANEL_WINDOW: std::sync::Mutex<Option<gpui::WindowId>> = std::sync::Mutex
 /// The settings window, so asking for it twice focuses the first one instead of
 /// stacking copies — a pairing request can arrive while it is already open.
 static SETTINGS_WINDOW: std::sync::Mutex<Option<gpui::WindowId>> = std::sync::Mutex::new(None);
+/// The persistent standalone hub window opened via the popup's pop-out button.
+static HUB_WINDOW: std::sync::Mutex<Option<gpui::WindowId>> = std::sync::Mutex::new(None);
 
 fn settings_window_id() -> Option<gpui::WindowId> {
     SETTINGS_WINDOW.lock().ok().and_then(|guard| *guard)
@@ -380,6 +382,74 @@ fn settings_window_id() -> Option<gpui::WindowId> {
 fn set_settings_window(id: Option<gpui::WindowId>) {
     if let Ok(mut guard) = SETTINGS_WINDOW.lock() {
         *guard = id;
+    }
+}
+
+fn hub_window_id() -> Option<gpui::WindowId> {
+    HUB_WINDOW.lock().ok().and_then(|guard| *guard)
+}
+
+fn set_hub_window(id: Option<gpui::WindowId>) {
+    if let Ok(mut guard) = HUB_WINDOW.lock() {
+        *guard = id;
+    }
+}
+
+/// Opens (or focuses) the persistent, resizable standalone Manis Pocket window
+/// on the requested tab so users can keep chats, shares, or devices open.
+fn open_hub_window(cx: &mut App, initial_tab: panel::PanelTab) {
+    if let Some(id) = hub_window_id() {
+        for handle in cx.windows() {
+            if handle.window_id() == id {
+                if let Some(typed) = handle.downcast::<HistoryPanel>() {
+                    let _ = typed.update(cx, |panel, window, cx| {
+                        panel.set_active_tab(initial_tab, window, cx);
+                        window.activate_window();
+                    });
+                }
+                cx.activate(true);
+                return;
+            }
+        }
+        set_hub_window(None);
+    }
+
+    let bounds = Bounds::centered(None, size(px(580.0), px(720.0)), cx);
+    let opened = gpui_kit::open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(480.0), px(460.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(SharedString::from("Manis Pocket")),
+                ..Default::default()
+            }),
+            app_id: Some("io.github.kaigedong.ManisPocket".to_string()),
+            ..Default::default()
+        },
+        cx,
+        move |window, cx| {
+            let panel = cx.new(|cx| {
+                HistoryPanel::new_with_mode(panel::PanelMode::Standalone, initial_tab, window, cx)
+            });
+            let handle = panel.clone();
+            window.defer(cx, move |_window, cx| {
+                handle.update(cx, |panel, cx| {
+                    panel.sync_checked(cx);
+                    panel.load_app_icons(cx);
+                    panel.load_row_images(cx);
+                    panel.load_preview_image(cx);
+                });
+            });
+            panel
+        },
+    );
+    match opened {
+        Ok((handle, _)) => {
+            set_hub_window(Some(handle.window_id()));
+            cx.activate(true);
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+        Err(error) => eprintln!("could not open the standalone window: {error}"),
     }
 }
 
@@ -704,6 +774,10 @@ fn main() -> std::process::ExitCode {
                     set_panel_window(None);
                     panel::preview_window::close(cx);
                 }
+                if hub_window_id() == Some(id) {
+                    set_hub_window(None);
+                    panel::preview_window::close(cx);
+                }
             });
             std::mem::forget(closed);
 
@@ -768,9 +842,11 @@ fn main() -> std::process::ExitCode {
                         match command {
                             ipc::IpcCommand::Toggle => cx.update(toggle_panel),
                             ipc::IpcCommand::RefreshPanel => cx.update(|cx| {
-                                if let Some(id) = panel_window_id() {
+                                for target_id in
+                                    [panel_window_id(), hub_window_id()].into_iter().flatten()
+                                {
                                     for handle in cx.windows() {
-                                        if handle.window_id() == id
+                                        if handle.window_id() == target_id
                                             && let Some(typed) = handle.downcast::<HistoryPanel>()
                                         {
                                             let _ = typed.update(cx, |panel, _, cx| {

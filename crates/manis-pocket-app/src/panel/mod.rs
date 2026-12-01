@@ -6,6 +6,7 @@
 
 use crate::*;
 
+mod chat;
 mod list;
 mod metrics;
 pub(crate) mod preview_window;
@@ -94,6 +95,26 @@ pub(crate) struct HistoryPanel {
     device_snapshot: tabs::DeviceSnapshot,
     /// Shared app updater state for the Manis-style top-bar update pill.
     updater: Option<Entity<updater::UpdateStore>>,
+    /// Composer text box for the `对话` tab.
+    chat_input: Entity<InputState>,
+    /// Group-name text box inside the inline `+ 拉群` drawer.
+    group_name_input: Entity<InputState>,
+    /// Cached DM and group conversations ordered by most recent activity.
+    conversations: Vec<manis_pocket_core::chat::Conversation>,
+    /// Currently selected conversation ID in the `对话` tab.
+    active_conversation_id: Option<String>,
+    /// Chronological messages for `active_conversation_id`.
+    chat_messages: Vec<manis_pocket_core::chat::ChatMessage>,
+    /// Whether the inline `+ 拉群` drawer is currently expanded.
+    creating_group: bool,
+    /// Remote peer IDs toggled into the group draft.
+    group_draft_members: Vec<String>,
+    /// Scroll handle for the `对话` message timeline.
+    chat_scroll_handle: gpui::ScrollHandle,
+    /// Brief feedback banner above the composer (e.g. file send error).
+    chat_status_hint: Option<String>,
+    /// Temporarily disables popup auto-dismiss while a native file picker is open.
+    suppress_popup_blur: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HistoryPanel {
@@ -117,6 +138,14 @@ impl HistoryPanel {
 
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder(SharedString::from("搜索剪贴板…")));
+        let chat_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(SharedString::from("输入消息，回车发送…"))
+        });
+        let group_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(SharedString::from("输入群聊名称，例如：设计联调群"))
+        });
+        let suppress_popup_blur = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pins_position = settings.pins_position.clone();
         let arranged = rows::arrange(all_items.clone(), &pins_position, &settings.sort_by);
         // The panel opens with nothing highlighted: a highlighted row in the
@@ -165,10 +194,11 @@ impl HistoryPanel {
         // hub windows stay resident so users can browse devices or chat freely.
         if mode == PanelMode::Popup {
             let mut seen_active = false;
+            let blur_guard = suppress_popup_blur.clone();
             cx.observe_window_activation(window, move |_this, window, _cx| {
                 if window.is_window_active() {
                     seen_active = true;
-                } else if seen_active {
+                } else if seen_active && !blur_guard.load(std::sync::atomic::Ordering::Relaxed) {
                     window.remove_window();
                 }
             })
@@ -208,12 +238,40 @@ impl HistoryPanel {
         })
         .detach();
 
+        cx.subscribe_in(
+            &chat_input,
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    this.send_current_chat_text(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &group_name_input,
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_group_creation(window, cx);
+                }
+            },
+        )
+        .detach();
+
         let updater = updater::entity(cx);
         if let Some(store) = &updater {
             cx.observe(store, |_, _, cx| cx.notify()).detach();
         }
 
         let device_snapshot = load_device_snapshot(&history);
+        let conversations = history.list_conversations().unwrap_or_default();
+        let active_conversation_id = conversations.first().map(|c| c.id.clone());
+        let chat_messages = active_conversation_id
+            .as_deref()
+            .and_then(|id| history.list_chat_messages(id, 200).ok())
+            .unwrap_or_default();
 
         Self {
             history,
@@ -252,6 +310,16 @@ impl HistoryPanel {
             active_tab: initial_tab,
             device_snapshot,
             updater,
+            chat_input,
+            group_name_input,
+            conversations,
+            active_conversation_id,
+            chat_messages,
+            creating_group: false,
+            group_draft_members: Vec::new(),
+            chat_scroll_handle: gpui::ScrollHandle::new(),
+            chat_status_hint: None,
+            suppress_popup_blur,
         }
     }
 
@@ -273,6 +341,14 @@ impl HistoryPanel {
             window.focus(&focus_handle, cx);
         }
         self.active_tab = tab;
+        if tab == PanelTab::Chat {
+            self.reload_chat(true);
+            if self.active_conversation_id.is_some() {
+                let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+                window.focus(&focus_handle, cx);
+                self.chat_scroll_handle.scroll_to_bottom();
+            }
+        }
         cx.notify();
     }
 
@@ -296,12 +372,252 @@ impl HistoryPanel {
         cx.notify();
     }
 
+    /// Toggles a paired peer between `self_device` (clipboard + chat) and `friend`
+    /// (chat/files only, clipboard strictly isolated).
+    pub(crate) fn toggle_peer_trust_tier(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        let current = self
+            .history
+            .get_peer_trust_tier(&peer_id)
+            .unwrap_or(manis_pocket_core::chat::TrustTier::SelfDevice);
+        let next = match current {
+            manis_pocket_core::chat::TrustTier::SelfDevice => {
+                manis_pocket_core::chat::TrustTier::Friend
+            }
+            manis_pocket_core::chat::TrustTier::Friend => {
+                manis_pocket_core::chat::TrustTier::SelfDevice
+            }
+        };
+        if let Err(err) = self.history.set_peer_trust_tier(&peer_id, next) {
+            eprintln!("failed to update peer trust tier: {err:?}");
+        }
+        self.device_snapshot = load_device_snapshot(&self.history);
+        cx.notify();
+    }
+
+    /// Opens or creates a 1:1 DM with `peer_id` and switches to the `对话` tab.
+    pub(crate) fn open_dm_with_peer(
+        &mut self,
+        peer_id: String,
+        peer_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.history.ensure_dm_conversation(&peer_id, &peer_name) {
+            Ok(conv) => {
+                self.active_conversation_id = Some(conv.id);
+                self.creating_group = false;
+                self.chat_status_hint = None;
+                self.active_tab = PanelTab::Chat;
+                self.cancel_image_preview(cx);
+                self.device_snapshot = load_device_snapshot(&self.history);
+                self.reload_chat(true);
+                let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+                window.focus(&focus_handle, cx);
+                self.chat_scroll_handle.scroll_to_bottom();
+                cx.notify();
+            }
+            Err(err) => {
+                self.chat_status_hint = Some(format!("无法创建对话：{err:?}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Switches the active conversation inside the `对话` tab and clears its unread badge.
+    pub(crate) fn select_conversation(
+        &mut self,
+        conv_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_conversation_id = Some(conv_id);
+        self.chat_status_hint = None;
+        self.reload_chat(true);
+        let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        self.chat_scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Expands or collapses the inline `+ 拉群` drawer.
+    pub(crate) fn toggle_group_creator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.creating_group = !self.creating_group;
+        self.chat_status_hint = None;
+        if self.creating_group {
+            self.device_snapshot = load_device_snapshot(&self.history);
+            self.group_draft_members = self
+                .device_snapshot
+                .paired
+                .iter()
+                .map(|p| p.peer_id.clone())
+                .collect();
+            let focus_handle = self.group_name_input.read(cx).focus_handle(cx);
+            window.focus(&focus_handle, cx);
+        } else {
+            self.group_draft_members.clear();
+        }
+        cx.notify();
+    }
+
+    /// Toggles whether `peer_id` is included in the new group draft.
+    pub(crate) fn toggle_group_draft_member(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self.group_draft_members.iter().position(|m| m == &peer_id) {
+            self.group_draft_members.remove(pos);
+        } else {
+            self.group_draft_members.push(peer_id);
+        }
+        cx.notify();
+    }
+
+    /// Persists and broadcasts a new multi-device group conversation.
+    pub(crate) fn submit_group_creation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_title = self.group_name_input.read(cx).value().to_string();
+        let title = if raw_title.trim().is_empty() {
+            format!("多端群聊 ({})", self.group_draft_members.len() + 1)
+        } else {
+            raw_title.trim().to_string()
+        };
+        if self.group_draft_members.is_empty() {
+            self.chat_status_hint = Some("请至少选择一台已配对设备".to_string());
+            cx.notify();
+            return;
+        }
+        match self
+            .history
+            .create_group_conversation(&title, self.group_draft_members.clone())
+        {
+            Ok(conv) => {
+                self.creating_group = false;
+                self.group_draft_members.clear();
+                self.group_name_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.active_conversation_id = Some(conv.id);
+                self.chat_status_hint = None;
+                self.reload_chat(true);
+                let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+                window.focus(&focus_handle, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.chat_status_hint = Some(format!("创建群聊失败：{err:?}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Sends the current text from `chat_input` to the active conversation.
+    pub(crate) fn send_current_chat_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conv_id) = self.active_conversation_id.clone() else {
+            return;
+        };
+        let text = self.chat_input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        let sender = self.settings.sync_device_name.clone();
+        match self.history.send_chat_text(&conv_id, &sender, &text) {
+            Ok(_) => {
+                self.chat_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.chat_status_hint = None;
+                self.reload_chat(true);
+                self.chat_scroll_handle.scroll_to_bottom();
+            }
+            Err(err) => {
+                self.chat_status_hint = Some(format!("发送失败：{err:?}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the OS file picker and sends each chosen image or file copy into the
+    /// active conversation without dismissing the popup on focus loss.
+    pub(crate) fn pick_and_send_chat_files(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conv_id) = self.active_conversation_id.clone() else {
+            return;
+        };
+        let sender = self.settings.sync_device_name.clone();
+        let history = self.history.clone();
+        let blur_guard = self.suppress_popup_blur.clone();
+        blur_guard.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择要发送的图片或文件副本".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await.ok().and_then(|res| res.ok()).flatten();
+            blur_guard.store(false, std::sync::atomic::Ordering::Relaxed);
+            let Some(paths) = picked else {
+                return;
+            };
+            let mut last_error: Option<String> = None;
+            for path in paths {
+                let res = if chat::is_inline_image_path(&path) {
+                    history.send_chat_image(&conv_id, &sender, &path)
+                } else {
+                    history.send_chat_file(&conv_id, &sender, &path)
+                };
+                if let Err(err) = res {
+                    last_error = Some(format!("发送 {} 失败：{err:?}", path.display()));
+                }
+            }
+            let _ = this.update(cx, |panel, cx| {
+                panel.chat_status_hint = last_error;
+                panel.reload_chat(true);
+                panel.chat_scroll_handle.scroll_to_bottom();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reload_chat(&mut self, mark_active_read: bool) {
+        self.conversations = self.history.list_conversations().unwrap_or_default();
+        if let Some(active) = &self.active_conversation_id {
+            if !self.conversations.iter().any(|c| &c.id == active) {
+                self.active_conversation_id = self.conversations.first().map(|c| c.id.clone());
+            }
+        } else {
+            self.active_conversation_id = self.conversations.first().map(|c| c.id.clone());
+        }
+        if let Some(active_id) = self.active_conversation_id.clone() {
+            if mark_active_read {
+                let _ = self.history.mark_conversation_read(&active_id);
+                if let Some(conv) = self.conversations.iter_mut().find(|c| c.id == active_id) {
+                    conv.unread_count = 0;
+                }
+            }
+            self.chat_messages = self
+                .history
+                .list_chat_messages(&active_id, 200)
+                .unwrap_or_default();
+        } else {
+            self.chat_messages.clear();
+        }
+    }
+
+    fn total_chat_unread(&self) -> i64 {
+        self.conversations
+            .iter()
+            .map(|c| c.unread_count.max(0))
+            .sum()
+    }
+
     /// Reloads settings and history metadata from SQLite (called when an agent
     /// mutates clipboard state through the live Control API).
     pub(crate) fn reload_history(&mut self, cx: &mut Context<Self>) {
         self.settings = settings::Settings::load(&storage_path());
         self.all_items = self.history.load_metadata().unwrap_or_default();
         self.device_snapshot = load_device_snapshot(&self.history);
+        self.reload_chat(self.active_tab == PanelTab::Chat);
         self.refresh(cx);
         cx.notify();
     }
@@ -331,6 +647,19 @@ impl HistoryPanel {
             }
             sync_runtime::SyncNotice::PeersChanged => {
                 self.device_snapshot = load_device_snapshot(&self.history);
+                cx.notify();
+            }
+            sync_runtime::SyncNotice::ChatUpdated { conversation_id } => {
+                let viewing_chat = self.active_tab == PanelTab::Chat;
+                if self.active_conversation_id.is_none()
+                    && let Some(conv_id) = conversation_id
+                {
+                    self.active_conversation_id = Some(conv_id);
+                }
+                self.reload_chat(viewing_chat);
+                if viewing_chat {
+                    self.chat_scroll_handle.scroll_to_bottom();
+                }
                 cx.notify();
             }
         }
@@ -1290,7 +1619,21 @@ impl Render for HistoryPanel {
 
         let active_card_body = match self.active_tab {
             PanelTab::Clipboard => self.render_clipboard_card(cx),
-            PanelTab::Chat => tabs::render_chat_tab(&self.device_snapshot, self.mode, cx),
+            PanelTab::Chat => chat::render_chat_tab(
+                chat::ChatViewProps {
+                    snapshot: &self.device_snapshot,
+                    conversations: &self.conversations,
+                    active_conversation_id: self.active_conversation_id.as_deref(),
+                    messages: &self.chat_messages,
+                    creating_group: self.creating_group,
+                    group_draft_members: &self.group_draft_members,
+                    chat_input: &self.chat_input,
+                    group_name_input: &self.group_name_input,
+                    scroll_handle: &self.chat_scroll_handle,
+                    status_hint: self.chat_status_hint.as_deref(),
+                },
+                cx,
+            ),
             PanelTab::Shares => tabs::render_shares_tab(&self.device_snapshot, &self.settings),
             PanelTab::Devices => {
                 tabs::render_devices_tab(&self.device_snapshot, &self.settings, cx)
@@ -1325,6 +1668,7 @@ impl Render for HistoryPanel {
                     .child(tabs::render_tab_bar(
                         self.active_tab,
                         count,
+                        self.total_chat_unread(),
                         self.device_snapshot.badge_count(),
                         self.device_snapshot.pending.len(),
                         cx,

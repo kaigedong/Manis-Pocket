@@ -4,6 +4,7 @@
 #![allow(unreachable_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use futures::StreamExt;
 use libp2p::gossipsub::{self, IdentTopic, MessageAuthenticity, MessageId};
 use libp2p::identity::Keypair;
 use libp2p::mdns;
-use libp2p::request_response::{self, ProtocolSupport};
+use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{PeerId, SwarmBuilder};
 use sha2::{Digest, Sha256};
@@ -22,9 +23,10 @@ use crate::error::ErrorCode;
 use crate::register::{self, ClipboardRegister, ClipboardUpdate, ClipboardValue, MergeResult};
 use crate::state::{SharedState, SyncCommand, SyncState};
 use crate::types::{
-    ApplyStatus, CLIPBOARD_PROTOCOL, ClipboardRequest, ClipboardResponse, FILE_TRANSFER_PROTOCOL,
-    FileChunk, FileRequest, LISTEN_PORT, PAIRING_PROTOCOL, PairingMessage, PeerInfo, SyncEvent,
-    SyncItem, SyncItemContent,
+    ApplyStatus, CHAT_PROTOCOL, CLIPBOARD_PROTOCOL, ChatEnvelope, ChatWireRequest,
+    ChatWireResponse, ClipboardRequest, ClipboardResponse, FILE_TRANSFER_PROTOCOL, FileChunk,
+    FileRequest, LISTEN_PORT, PAIRING_PROTOCOL, PairingMessage, PeerInfo, SyncEvent, SyncItem,
+    SyncItemContent,
 };
 
 const PAIRING_TOPIC: &str = "manis-pocket-sync-pairing-v2";
@@ -35,6 +37,8 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 /// 1 MiB default: a 10 MiB PNG becomes ~13.3 MiB of base64, and 20 MiB leaves room
 /// for the envelope and the CBOR framing.
 const MAX_CLIPBOARD_MESSAGE_BYTES: u64 = 20 * 1024 * 1024;
+/// Ceiling for one chat request frame (inline images <= 4 MiB or 256 KiB file chunks).
+const MAX_CHAT_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 
 struct PendingPairing {
     session_id: String,
@@ -44,6 +48,32 @@ struct PendingPairing {
     created_at: Instant,
 }
 
+/// Tracks an active outbound chunked file transfer to one peer.
+struct OutboundFileTransfer {
+    message_id: String,
+    conversation_id: String,
+    source_path: PathBuf,
+    file_size: u64,
+    total_chunks: u32,
+    chunk_size: u32,
+    sent_bytes: u64,
+}
+
+/// Associates a libp2p outbound chat request ID with the UI delivery/transfer it drives.
+enum OutboundChatContext {
+    Message {
+        message_id: String,
+    },
+    FileHeader {
+        key: (String, PeerId),
+    },
+    FileChunk {
+        key: (String, PeerId),
+        chunk_index: u32,
+        chunk_bytes: u64,
+    },
+}
+
 #[derive(NetworkBehaviour)]
 pub struct ManisPocketBehaviour {
     pub mdns: mdns::tokio::Behaviour,
@@ -51,6 +81,7 @@ pub struct ManisPocketBehaviour {
     pub identify: libp2p::identify::Behaviour,
     pub clipboard_sync: request_response::cbor::Behaviour<ClipboardRequest, ClipboardResponse>,
     pub file_transfer: request_response::cbor::Behaviour<FileRequest, FileChunk>,
+    pub chat: request_response::cbor::Behaviour<ChatWireRequest, ChatWireResponse>,
 }
 
 pub struct NetworkManager {
@@ -59,7 +90,12 @@ pub struct NetworkManager {
     state: SharedState,
     discovered_peers: HashMap<PeerId, PeerInfo>,
     paired_peers: HashSet<PeerId>,
+    /// Subset of `paired_peers` whose trust tier allows automatic clipboard sync
+    /// (`self_device` peers; `friend` peers are isolated to chat & file transfers).
+    clipboard_peers: HashSet<PeerId>,
     pending_pairings: HashMap<PeerId, PendingPairing>,
+    outbound_chat: HashMap<OutboundRequestId, OutboundChatContext>,
+    outbound_files: HashMap<(String, PeerId), OutboundFileTransfer>,
     clipboard: ClipboardRegister,
     clipboard_store: Option<PathBuf>,
     clipboard_ready: bool,
@@ -140,6 +176,7 @@ impl NetworkManager {
         Self::build(command_rx, state, local_key, port, Some(store_path))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn build(
         command_rx: mpsc::UnboundedReceiver<SyncCommand>,
         state: SharedState,
@@ -220,12 +257,26 @@ impl NetworkManager {
             request_response::Config::default(),
         );
 
+        let chat_codec =
+            request_response::cbor::codec::Codec::<ChatWireRequest, ChatWireResponse>::default()
+                .set_request_size_maximum(MAX_CHAT_MESSAGE_BYTES)
+                .set_response_size_maximum(MAX_CHAT_MESSAGE_BYTES);
+        let chat = request_response::Behaviour::with_codec(
+            chat_codec,
+            [(
+                libp2p::StreamProtocol::new(CHAT_PROTOCOL),
+                ProtocolSupport::Full,
+            )],
+            request_response::Config::default(),
+        );
+
         let behaviour = ManisPocketBehaviour {
             mdns: mdns_behaviour,
             gossipsub: gossipsub_behaviour,
             identify,
             clipboard_sync,
             file_transfer,
+            chat,
         };
 
         let swarm = SwarmBuilder::with_existing_identity(local_key)
@@ -247,7 +298,10 @@ impl NetworkManager {
             state,
             discovered_peers: HashMap::new(),
             paired_peers: HashSet::new(),
+            clipboard_peers: HashSet::new(),
             pending_pairings: HashMap::new(),
+            outbound_chat: HashMap::new(),
+            outbound_files: HashMap::new(),
             clipboard,
             clipboard_ready: true,
             pending_persist: false,
@@ -277,10 +331,29 @@ impl NetworkManager {
         for id in peer_ids {
             if let Ok(peer) = id.parse::<PeerId>() {
                 self.paired_peers.insert(peer);
+                self.clipboard_peers.insert(peer);
             }
         }
         log::info!(
             "Restored {} paired peer(s) from DB",
+            self.paired_peers.len()
+        );
+    }
+
+    /// Restricts automatic clipboard sync to the specified subset of paired peers
+    /// (`self_device` peers), isolating `friend` peers to chat & file transfers.
+    pub fn set_initial_clipboard_peers(&mut self, peer_ids: Vec<String>) {
+        self.clipboard_peers.clear();
+        for id in peer_ids {
+            if let Ok(peer) = id.parse::<PeerId>()
+                && self.paired_peers.contains(&peer)
+            {
+                self.clipboard_peers.insert(peer);
+            }
+        }
+        log::info!(
+            "Clipboard sync enabled for {} of {} paired peer(s)",
+            self.clipboard_peers.len(),
             self.paired_peers.len()
         );
     }
@@ -441,7 +514,7 @@ impl NetworkManager {
 
             SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                 log::info!("Connection established with {peer_id}");
-                if self.paired_peers.contains(&peer_id) {
+                if self.clipboard_peers.contains(&peer_id) {
                     self.request_head(peer_id);
                 }
                 if let Some(peer_info) = self.discovered_peers.get_mut(&peer_id) {
@@ -517,6 +590,34 @@ impl NetworkManager {
                 log::error!("Listener error: {error:?}");
             }
 
+            // ── Chat & chunked file copies ───────────────────
+            SwarmEvent::Behaviour(ManisPocketBehaviourEvent::Chat(
+                request_response::Event::Message { peer, message, .. },
+            )) => match message {
+                request_response::Message::Request {
+                    request, channel, ..
+                } => {
+                    self.handle_chat_request(peer, request, channel);
+                }
+                request_response::Message::Response {
+                    request_id,
+                    response,
+                } => {
+                    self.handle_chat_response(peer, request_id, response);
+                }
+            },
+            SwarmEvent::Behaviour(ManisPocketBehaviourEvent::Chat(
+                request_response::Event::OutboundFailure {
+                    peer,
+                    request_id,
+                    error,
+                    ..
+                },
+            )) => {
+                log::warn!("Chat request to {peer} failed: {error:?}");
+                self.handle_chat_outbound_failure(peer, request_id, format!("{error:?}"));
+            }
+
             // ── File transfer ────────────────────────────────
             SwarmEvent::Behaviour(ManisPocketBehaviourEvent::FileTransfer(
                 request_response::Event::Message { peer, message, .. },
@@ -551,7 +652,7 @@ impl NetworkManager {
         request: ClipboardRequest,
         channel: request_response::ResponseChannel<ClipboardResponse>,
     ) {
-        if !self.paired_peers.contains(&peer) || !self.clipboard_ready {
+        if !self.clipboard_peers.contains(&peer) || !self.clipboard_ready {
             let response = match request {
                 ClipboardRequest::Head { .. } => ClipboardResponse::Head {
                     head: None,
@@ -581,7 +682,7 @@ impl NetworkManager {
     }
 
     fn handle_clipboard_response(&mut self, peer: PeerId, response: ClipboardResponse) {
-        if !self.paired_peers.contains(&peer) || !self.clipboard_ready {
+        if !self.clipboard_peers.contains(&peer) || !self.clipboard_ready {
             return;
         }
         match response {
@@ -636,9 +737,8 @@ impl NetworkManager {
                     peer_id: peer.to_string(),
                     content,
                 });
-                // Propagate to the other paired peers: with three or more
-                // devices the sender may not be connected to all of them.
-                for other in self.paired_peers.iter().copied().collect::<Vec<_>>() {
+                // Propagate to the other self-device peers (friends stay isolated).
+                for other in self.clipboard_peers.iter().copied().collect::<Vec<_>>() {
                     if other != *peer {
                         self.send_current(other, update.clone());
                     }
@@ -750,6 +850,7 @@ impl NetworkManager {
                 .map_or_default(|pending| pending.session_id.clone());
             self.pending_pairings.remove(&peer);
             self.paired_peers.insert(peer);
+            self.clipboard_peers.insert(peer);
             // Keep confirming for a while: the peer may have missed the message
             // that completed our side, and without a repeat it waits forever.
             self.recent_confirms
@@ -958,7 +1059,51 @@ impl NetworkManager {
             SyncCommand::Unpair { peer_id } => {
                 if let Ok(peer) = peer_id.parse::<PeerId>() {
                     self.paired_peers.remove(&peer);
+                    self.clipboard_peers.remove(&peer);
                 }
+            }
+            SyncCommand::SetClipboardSyncAllowed { peer_id, allowed } => {
+                if let Ok(peer) = peer_id.parse::<PeerId>()
+                    && self.paired_peers.contains(&peer)
+                {
+                    if allowed {
+                        self.clipboard_peers.insert(peer);
+                        if self.swarm.is_connected(&peer) {
+                            self.request_head(peer);
+                        }
+                    } else {
+                        self.clipboard_peers.remove(&peer);
+                    }
+                }
+            }
+            SyncCommand::SendChatMessage {
+                target_peers,
+                envelope,
+                inline_bytes,
+            } => {
+                self.send_chat_message(target_peers, envelope, inline_bytes.as_deref());
+            }
+            SyncCommand::SendGroupSync {
+                target_peers,
+                conversation_id,
+                title,
+                member_peer_ids,
+                created_at,
+            } => {
+                self.send_group_sync(
+                    target_peers,
+                    &conversation_id,
+                    &title,
+                    &member_peer_ids,
+                    created_at,
+                );
+            }
+            SyncCommand::SendChatFile {
+                target_peers,
+                envelope,
+                source_path,
+            } => {
+                self.send_chat_file(target_peers, envelope, &source_path);
             }
             SyncCommand::SendFileChunk {
                 peer_id,
@@ -1065,7 +1210,7 @@ impl NetworkManager {
             self.clipboard_ready = true;
         }
         let peers: Vec<_> = self
-            .paired_peers
+            .clipboard_peers
             .iter()
             .copied()
             .filter(|peer| self.swarm.is_connected(peer))
@@ -1135,12 +1280,406 @@ impl NetworkManager {
         }
         self.pending_persist = false;
         self.clipboard_ready = true;
-        for peer in self.paired_peers.iter().copied().collect::<Vec<_>>() {
+        for peer in self.clipboard_peers.iter().copied().collect::<Vec<_>>() {
             self.send_current(peer, update.clone());
         }
         if !was_ready {
             self.reconcile_all();
         }
+    }
+
+    // ── Multi-device chat & chunked file copy transfer ────────────
+
+    fn respond_chat(
+        &mut self,
+        channel: request_response::ResponseChannel<ChatWireResponse>,
+        ok: bool,
+        error: Option<String>,
+    ) {
+        if self
+            .swarm
+            .behaviour_mut()
+            .chat
+            .send_response(channel, ChatWireResponse::Ack { ok, error })
+            .is_err()
+        {
+            log::warn!("Chat response channel closed");
+        }
+    }
+
+    fn handle_chat_request(
+        &mut self,
+        peer: PeerId,
+        request: ChatWireRequest,
+        channel: request_response::ResponseChannel<ChatWireResponse>,
+    ) {
+        if !self.paired_peers.contains(&peer) {
+            self.respond_chat(channel, false, Some("peer is not paired".into()));
+            return;
+        }
+        match request {
+            ChatWireRequest::Message {
+                envelope,
+                inline_bytes,
+            } => {
+                let inline_b64 = inline_bytes
+                    .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
+                self.state_emit(&SyncEvent::ChatMessageReceived {
+                    peer_id: peer.to_string(),
+                    envelope,
+                    inline_b64,
+                });
+                self.respond_chat(channel, true, None);
+            }
+            ChatWireRequest::FileChunk {
+                message_id,
+                conversation_id,
+                chunk_index,
+                total_chunks,
+                data,
+            } => {
+                let data_b64 = base64::engine::general_purpose::STANDARD.encode(data);
+                self.state_emit(&SyncEvent::ChatFileChunkReceived {
+                    peer_id: peer.to_string(),
+                    message_id,
+                    conversation_id,
+                    chunk_index,
+                    total_chunks,
+                    data_b64,
+                });
+                self.respond_chat(channel, true, None);
+            }
+            ChatWireRequest::GroupSync {
+                conversation_id,
+                title,
+                member_peer_ids,
+                created_at,
+            } => {
+                self.state_emit(&SyncEvent::ChatGroupSynced {
+                    peer_id: peer.to_string(),
+                    conversation_id,
+                    title,
+                    member_peer_ids,
+                    created_at,
+                });
+                self.respond_chat(channel, true, None);
+            }
+        }
+    }
+
+    fn handle_chat_response(
+        &mut self,
+        peer: PeerId,
+        request_id: OutboundRequestId,
+        response: ChatWireResponse,
+    ) {
+        let Some(ctx) = self.outbound_chat.remove(&request_id) else {
+            return;
+        };
+        let ChatWireResponse::Ack { ok, error } = response;
+        match ctx {
+            OutboundChatContext::Message { message_id } => {
+                self.state_emit(&SyncEvent::ChatDeliveryUpdated {
+                    message_id,
+                    peer_id: peer.to_string(),
+                    delivered: ok,
+                });
+            }
+            OutboundChatContext::FileHeader { key } => {
+                if ok {
+                    let message_id = key.0.clone();
+                    self.state_emit(&SyncEvent::ChatDeliveryUpdated {
+                        message_id,
+                        peer_id: peer.to_string(),
+                        delivered: true,
+                    });
+                    self.pump_next_file_chunk(key, 0);
+                } else {
+                    self.outbound_files.remove(&key);
+                    self.state_emit(&SyncEvent::ChatTransferComplete {
+                        message_id: key.0,
+                        peer_id: peer.to_string(),
+                        success: false,
+                        error: error.or_else(|| Some("peer rejected file header".into())),
+                    });
+                }
+            }
+            OutboundChatContext::FileChunk {
+                key,
+                chunk_index,
+                chunk_bytes,
+            } => {
+                if !ok {
+                    self.outbound_files.remove(&key);
+                    self.state_emit(&SyncEvent::ChatTransferComplete {
+                        message_id: key.0,
+                        peer_id: peer.to_string(),
+                        success: false,
+                        error: error.or_else(|| Some("peer rejected file chunk".into())),
+                    });
+                    return;
+                }
+                let next_step = if let Some(xfer) = self.outbound_files.get_mut(&key) {
+                    xfer.sent_bytes = (xfer.sent_bytes + chunk_bytes).min(xfer.file_size);
+                    let progress = (xfer.sent_bytes, xfer.file_size);
+                    let next_chunk = chunk_index + 1;
+                    let done = next_chunk >= xfer.total_chunks;
+                    Some((progress, next_chunk, done))
+                } else {
+                    None
+                };
+
+                if let Some(((sent, total), next_chunk, done)) = next_step {
+                    self.state_emit(&SyncEvent::ChatTransferProgress {
+                        message_id: key.0.clone(),
+                        peer_id: peer.to_string(),
+                        transferred_bytes: sent,
+                        total_bytes: total,
+                    });
+                    if done {
+                        self.outbound_files.remove(&key);
+                        self.state_emit(&SyncEvent::ChatTransferComplete {
+                            message_id: key.0,
+                            peer_id: peer.to_string(),
+                            success: true,
+                            error: None,
+                        });
+                    } else {
+                        self.pump_next_file_chunk(key, next_chunk);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_chat_outbound_failure(
+        &mut self,
+        peer: PeerId,
+        request_id: OutboundRequestId,
+        error: String,
+    ) {
+        let Some(ctx) = self.outbound_chat.remove(&request_id) else {
+            return;
+        };
+        match ctx {
+            OutboundChatContext::Message { message_id } => {
+                self.state_emit(&SyncEvent::ChatDeliveryUpdated {
+                    message_id,
+                    peer_id: peer.to_string(),
+                    delivered: false,
+                });
+            }
+            OutboundChatContext::FileHeader { key }
+            | OutboundChatContext::FileChunk { key, .. } => {
+                self.outbound_files.remove(&key);
+                self.state_emit(&SyncEvent::ChatTransferComplete {
+                    message_id: key.0,
+                    peer_id: peer.to_string(),
+                    success: false,
+                    error: Some(error),
+                });
+            }
+        }
+    }
+
+    fn send_chat_message(
+        &mut self,
+        target_peers: Vec<String>,
+        envelope: ChatEnvelope,
+        inline_bytes: Option<&[u8]>,
+    ) {
+        let mut sent_any = false;
+        for raw_id in target_peers {
+            let Ok(peer) = raw_id.parse::<PeerId>() else {
+                continue;
+            };
+            if peer == self.local_peer_id || !self.paired_peers.contains(&peer) {
+                continue;
+            }
+            if !self.swarm.is_connected(&peer) {
+                let _ = self.swarm.dial(peer);
+                continue;
+            }
+            let req_id = self.swarm.behaviour_mut().chat.send_request(
+                &peer,
+                ChatWireRequest::Message {
+                    envelope: Box::new(envelope.clone()),
+                    inline_bytes: inline_bytes.map(<[u8]>::to_vec),
+                },
+            );
+            self.outbound_chat.insert(
+                req_id,
+                OutboundChatContext::Message {
+                    message_id: envelope.message_id.clone(),
+                },
+            );
+            sent_any = true;
+        }
+        if !sent_any {
+            self.state_emit(&SyncEvent::ChatDeliveryUpdated {
+                message_id: envelope.message_id,
+                peer_id: String::new(),
+                delivered: false,
+            });
+        }
+    }
+
+    fn send_group_sync(
+        &mut self,
+        target_peers: Vec<String>,
+        conversation_id: &str,
+        title: &str,
+        member_peer_ids: &[String],
+        created_at: i64,
+    ) {
+        for raw_id in target_peers {
+            let Ok(peer) = raw_id.parse::<PeerId>() else {
+                continue;
+            };
+            if peer == self.local_peer_id
+                || !self.paired_peers.contains(&peer)
+                || !self.swarm.is_connected(&peer)
+            {
+                continue;
+            }
+            self.swarm.behaviour_mut().chat.send_request(
+                &peer,
+                ChatWireRequest::GroupSync {
+                    conversation_id: conversation_id.to_string(),
+                    title: title.to_string(),
+                    member_peer_ids: member_peer_ids.to_owned(),
+                    created_at,
+                },
+            );
+        }
+    }
+
+    fn send_chat_file(
+        &mut self,
+        target_peers: Vec<String>,
+        envelope: ChatEnvelope,
+        source_path: &std::path::Path,
+    ) {
+        let Some(meta) = envelope.file_meta.clone() else {
+            self.state_emit(&SyncEvent::ChatTransferComplete {
+                message_id: envelope.message_id,
+                peer_id: String::new(),
+                success: false,
+                error: Some("missing file metadata".into()),
+            });
+            return;
+        };
+
+        let mut started_any = false;
+        for raw_id in target_peers {
+            let Ok(peer) = raw_id.parse::<PeerId>() else {
+                continue;
+            };
+            if peer == self.local_peer_id || !self.paired_peers.contains(&peer) {
+                continue;
+            }
+            if !self.swarm.is_connected(&peer) {
+                let _ = self.swarm.dial(peer);
+                continue;
+            }
+            let key = (envelope.message_id.clone(), peer);
+            self.outbound_files.insert(
+                key.clone(),
+                OutboundFileTransfer {
+                    message_id: envelope.message_id.clone(),
+                    conversation_id: envelope.conversation_id.clone(),
+                    source_path: source_path.to_path_buf(),
+                    file_size: meta.file_size,
+                    total_chunks: meta.total_chunks,
+                    chunk_size: meta.chunk_size,
+                    sent_bytes: 0,
+                },
+            );
+            let req_id = self.swarm.behaviour_mut().chat.send_request(
+                &peer,
+                ChatWireRequest::Message {
+                    envelope: Box::new(envelope.clone()),
+                    inline_bytes: None,
+                },
+            );
+            self.outbound_chat
+                .insert(req_id, OutboundChatContext::FileHeader { key });
+            started_any = true;
+        }
+        if !started_any {
+            self.state_emit(&SyncEvent::ChatTransferComplete {
+                message_id: envelope.message_id,
+                peer_id: String::new(),
+                success: false,
+                error: Some("no connected target peers".into()),
+            });
+        }
+    }
+
+    fn pump_next_file_chunk(&mut self, key: (String, PeerId), chunk_index: u32) {
+        let Some(xfer) = self.outbound_files.get(&key) else {
+            return;
+        };
+        if xfer.total_chunks == 0 {
+            let peer = key.1;
+            let message_id = key.0.clone();
+            self.outbound_files.remove(&key);
+            self.state_emit(&SyncEvent::ChatTransferComplete {
+                message_id,
+                peer_id: peer.to_string(),
+                success: true,
+                error: None,
+            });
+            return;
+        }
+
+        let offset = u64::from(chunk_index) * u64::from(xfer.chunk_size);
+        let read_result = std::fs::File::open(&xfer.source_path).and_then(|mut file| {
+            file.seek(SeekFrom::Start(offset))?;
+            let remaining = usize::try_from(xfer.file_size.saturating_sub(offset))
+                .unwrap_or(xfer.chunk_size as usize);
+            let to_read = remaining.min(xfer.chunk_size as usize);
+            let mut buf = vec![0u8; to_read];
+            file.read_exact(&mut buf)?;
+            Ok(buf)
+        });
+
+        let data = match read_result {
+            Ok(data) => data,
+            Err(error) => {
+                let peer = key.1;
+                let message_id = key.0.clone();
+                self.outbound_files.remove(&key);
+                self.state_emit(&SyncEvent::ChatTransferComplete {
+                    message_id,
+                    peer_id: peer.to_string(),
+                    success: false,
+                    error: Some(format!("read chunk {chunk_index} failed: {error}")),
+                });
+                return;
+            }
+        };
+
+        let chunk_bytes = data.len() as u64;
+        let peer = key.1;
+        let req_id = self.swarm.behaviour_mut().chat.send_request(
+            &peer,
+            ChatWireRequest::FileChunk {
+                message_id: xfer.message_id.clone(),
+                conversation_id: xfer.conversation_id.clone(),
+                chunk_index,
+                total_chunks: xfer.total_chunks,
+                data,
+            },
+        );
+        self.outbound_chat.insert(
+            req_id,
+            OutboundChatContext::FileChunk {
+                key,
+                chunk_index,
+                chunk_bytes,
+            },
+        );
     }
 }
 
@@ -1303,5 +1842,310 @@ mod tests {
         drop(state);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+    fn two_peers_exchange_chat_chunks_and_isolate_friend_clipboard() {
+        use crate::{CHAT_FILE_CHUNK_BYTES, ChatFileMeta};
+        use base64::Engine;
+        use std::fmt::Write as _;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir =
+            std::env::temp_dir().join(format!("manis-chat-loopback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key_a = Keypair::generate_ed25519();
+        let peer_a = PeerId::from(key_a.public());
+        let key_b = Keypair::generate_ed25519();
+        let peer_b = PeerId::from(key_b.public());
+
+        let events_a: Arc<Mutex<Vec<SyncEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_b: Arc<Mutex<Vec<SyncEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let state_a: SharedState = Arc::new(Mutex::new(
+            crate::state::SyncState::new("MacBook", "dev-a").unwrap(),
+        ));
+        {
+            let sink = events_a.clone();
+            state_a
+                .lock()
+                .unwrap()
+                .on_event
+                .lock()
+                .replace(Box::new(move |json| {
+                    if let Ok(ev) = serde_json::from_str::<SyncEvent>(json) {
+                        sink.lock().unwrap().push(ev);
+                    }
+                }));
+        }
+        let state_b: SharedState = Arc::new(Mutex::new(
+            crate::state::SyncState::new("Omarchy2", "dev-b").unwrap(),
+        ));
+        {
+            let sink = events_b.clone();
+            state_b
+                .lock()
+                .unwrap()
+                .on_event
+                .lock()
+                .replace(Box::new(move |json| {
+                    if let Ok(ev) = serde_json::from_str::<SyncEvent>(json) {
+                        sink.lock().unwrap().push(ev);
+                    }
+                }));
+        }
+
+        let sample_path = dir.join("payload.bin");
+        let sample_bytes: Vec<u8> = (0usize..(CHAT_FILE_CHUNK_BYTES * 2 + 17_321))
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 5)) as u8)
+            .collect();
+        std::fs::write(&sample_path, &sample_bytes).unwrap();
+        let expected_sha256: String = {
+            let mut h = Sha256::new();
+            h.update(&sample_bytes);
+            let mut hex = String::with_capacity(64);
+            for b in h.finalize() {
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            hex
+        };
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (tx_a, rx_a) = mpsc::unbounded_channel();
+            let (tx_b, rx_b) = mpsc::unbounded_channel();
+
+            let mut net_a = NetworkManager::new_with_port_and_storage(
+                rx_a,
+                state_a.clone(),
+                key_a,
+                0,
+                dir.join("a-state.json"),
+            )
+            .unwrap();
+            let mut net_b = NetworkManager::new_with_port_and_storage(
+                rx_b,
+                state_b.clone(),
+                key_b,
+                0,
+                dir.join("b-state.json"),
+            )
+            .unwrap();
+
+            // Pre-pair A and B, with B marked as a Friend (clipboard sync disabled).
+            net_a.set_initial_paired_peers(vec![peer_b.to_string()]);
+            net_a.set_initial_clipboard_peers(vec![]);
+            net_b.set_initial_paired_peers(vec![peer_a.to_string()]);
+            net_b.set_initial_clipboard_peers(vec![]);
+
+            let task_a = tokio::spawn(async move {
+                net_a.run().await;
+            });
+            let task_b = tokio::spawn(async move {
+                net_b.run().await;
+            });
+
+            // Wait for B to start listening on a TCP port.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut b_port = None;
+            while Instant::now() < deadline {
+                let port = events_b.lock().unwrap().iter().find_map(|ev| match ev {
+                    SyncEvent::Listening { address } => address
+                        .split("/tcp/")
+                        .nth(1)
+                        .and_then(|rest| rest.split('/').next())
+                        .and_then(|p| p.parse::<u16>().ok()),
+                    _ => None,
+                });
+                if let Some(p) = port {
+                    b_port = Some(p);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let b_port = b_port.expect("peer B should acquire a listen port");
+
+            // Connect A -> B over loopback.
+            tx_a.send(SyncCommand::AddPeerAddress {
+                address: format!("/ip4/127.0.0.1/tcp/{b_port}"),
+            })
+            .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut connected = false;
+            while Instant::now() < deadline {
+                let is_connected = events_a.lock().unwrap().iter().any(|e| {
+                    matches!(
+                        e,
+                        SyncEvent::PeerDiscovered { peer }
+                            if peer.peer_id == peer_b.to_string() && peer.is_connected
+                    )
+                });
+                if is_connected {
+                    connected = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(connected, "peer A should connect to peer B");
+
+            // 1) Friend trust tier blocks clipboard sync while connected.
+            tx_a.send(SyncCommand::ObserveLocalClipboard {
+                value: ClipboardValue::Text("secret-clipboard".into()),
+            })
+            .unwrap();
+
+            // 2) Send group sync + text chat + multi-chunk file from A -> B.
+            tx_a.send(SyncCommand::SendGroupSync {
+                target_peers: vec![peer_b.to_string()],
+                conversation_id: "grp:test-1".into(),
+                title: "联调群".into(),
+                member_peer_ids: vec![peer_a.to_string(), peer_b.to_string()],
+                created_at: 1_700_000_000_000,
+            })
+            .unwrap();
+
+            tx_a.send(SyncCommand::SendChatMessage {
+                target_peers: vec![peer_b.to_string()],
+                envelope: ChatEnvelope {
+                    message_id: "msg-text-1".into(),
+                    conversation_id: "grp:test-1".into(),
+                    conversation_kind: "group".into(),
+                    conversation_title: "联调群".into(),
+                    member_peer_ids: vec![peer_a.to_string(), peer_b.to_string()],
+                    sender_name: "MacBook".into(),
+                    kind: "text".into(),
+                    body: "hello from MacBook".into(),
+                    file_meta: None,
+                    created_at: 1_700_000_001_000,
+                },
+                inline_bytes: None,
+            })
+            .unwrap();
+
+            let total_chunks = sample_bytes.len().div_ceil(CHAT_FILE_CHUNK_BYTES) as u32;
+            tx_a.send(SyncCommand::SendChatFile {
+                target_peers: vec![peer_b.to_string()],
+                envelope: ChatEnvelope {
+                    message_id: "msg-file-1".into(),
+                    conversation_id: "grp:test-1".into(),
+                    conversation_kind: "group".into(),
+                    conversation_title: "联调群".into(),
+                    member_peer_ids: vec![peer_a.to_string(), peer_b.to_string()],
+                    sender_name: "MacBook".into(),
+                    kind: "file_copy".into(),
+                    body: "payload.bin".into(),
+                    file_meta: Some(ChatFileMeta {
+                        file_name: "payload.bin".into(),
+                        file_size: sample_bytes.len() as u64,
+                        sha256: expected_sha256.clone(),
+                        total_chunks,
+                        chunk_size: CHAT_FILE_CHUNK_BYTES as u32,
+                    }),
+                    created_at: 1_700_000_002_000,
+                },
+                source_path: sample_path.clone(),
+            })
+            .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut all_delivered = false;
+            while Instant::now() < deadline {
+                let done = {
+                    let evs_a = events_a.lock().unwrap();
+                    let evs_b = events_b.lock().unwrap();
+                    let file_done_a = evs_a.iter().any(|e| {
+                        matches!(
+                            e,
+                            SyncEvent::ChatTransferComplete {
+                                message_id,
+                                success: true,
+                                ..
+                            } if message_id == "msg-file-1"
+                        )
+                    });
+                    let got_group_b = evs_b.iter().any(|e| {
+                        matches!(e, SyncEvent::ChatGroupSynced { conversation_id, .. } if conversation_id == "grp:test-1")
+                    });
+                    let got_text_b = evs_b.iter().any(|e| {
+                        matches!(e, SyncEvent::ChatMessageReceived { envelope, .. } if envelope.message_id == "msg-text-1")
+                    });
+                    let chunk_count_b = evs_b
+                        .iter()
+                        .filter(|e| {
+                            matches!(e, SyncEvent::ChatFileChunkReceived { message_id, .. } if message_id == "msg-file-1")
+                        })
+                        .count();
+                    file_done_a && got_group_b && got_text_b && chunk_count_b == total_chunks as usize
+                };
+                if done {
+                    all_delivered = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                all_delivered,
+                "group sync, text chat, and all file chunks should be delivered"
+            );
+
+            // Reassemble chunks on B and verify exact byte equality.
+            let mut chunks: Vec<(u32, Vec<u8>)> = events_b
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    SyncEvent::ChatFileChunkReceived {
+                        message_id,
+                        chunk_index,
+                        data_b64,
+                        ..
+                    } if message_id == "msg-file-1" => {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(data_b64)
+                            .ok()?;
+                        Some((*chunk_index, bytes))
+                    }
+                    _ => None,
+                })
+                .collect();
+            chunks.sort_by_key(|(idx, _)| *idx);
+            let reassembled: Vec<u8> = chunks.into_iter().flat_map(|(_, b)| b).collect();
+            assert_eq!(reassembled, sample_bytes);
+
+            // Verify B NEVER received the clipboard update because it is a Friend.
+            let leaked_clipboard = events_b
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SyncEvent::CurrentClipboardReceived { .. }));
+            assert!(
+                !leaked_clipboard,
+                "Friend peer must NOT receive automatic clipboard updates"
+            );
+
+            // Verify A received delivery ack for the text message.
+            let text_acked = events_a.lock().unwrap().iter().any(|e| {
+                matches!(
+                    e,
+                    SyncEvent::ChatDeliveryUpdated {
+                        message_id,
+                        delivered: true,
+                        ..
+                    } if message_id == "msg-text-1"
+                )
+            });
+            assert!(text_acked, "text message should be ACKed by peer B");
+
+            let _ = tx_a.send(SyncCommand::Shutdown);
+            let _ = tx_b.send(SyncCommand::Shutdown);
+            let _ = tokio::time::timeout(Duration::from_secs(2), task_a).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), task_b).await;
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

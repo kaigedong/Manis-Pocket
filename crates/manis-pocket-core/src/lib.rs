@@ -6,6 +6,8 @@
 
 #![warn(missing_docs)]
 
+/// Multi-device conversations, messages, trust tiers, and file-copy transfers.
+pub mod chat;
 /// Error types shared with the platform layers.
 pub mod error;
 /// The clipboard history: storage, deduplication, pins and trimming.

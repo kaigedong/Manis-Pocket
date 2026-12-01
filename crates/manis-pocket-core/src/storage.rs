@@ -2,6 +2,9 @@ use rusqlite::{Connection, params};
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::chat::{
+    ChatMessage, Conversation, ConversationKind, MessageKind, PairedPeerRecord, TrustTier,
+};
 use crate::model::{ClipboardContent, ClipboardItem, CoreError};
 
 /// The database: schema, migrations and the queries the history is built on.
@@ -179,6 +182,72 @@ impl Storage {
             self.rebuild_content_hashes()?;
         }
 
+        if current_version < 8 {
+            // Multi-device hub Phase 2: trust tiers isolating friend peers from
+            // clipboard sync, plus direct/group conversations and file transfers.
+            self.conn
+                .execute(
+                    "ALTER TABLE sync_pairs ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'self_device'",
+                    [],
+                )
+                .or_else(|e| {
+                    if e.to_string().contains("duplicate column name") {
+                        Ok(0)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+
+            self.conn
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS conversations (
+                        id TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL DEFAULT 'dm',
+                        title TEXT NOT NULL DEFAULT '',
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        unread_count INTEGER NOT NULL DEFAULT 0,
+                        last_message_preview TEXT NOT NULL DEFAULT ''
+                    );
+
+                    CREATE TABLE IF NOT EXISTS conversation_members (
+                        conversation_id TEXT NOT NULL,
+                        peer_id TEXT NOT NULL,
+                        joined_at INTEGER NOT NULL,
+                        PRIMARY KEY (conversation_id, peer_id),
+                        FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                    );
+
+                    CREATE TABLE IF NOT EXISTS chat_messages (
+                        id TEXT PRIMARY KEY,
+                        conversation_id TEXT NOT NULL,
+                        sender_peer_id TEXT NOT NULL,
+                        sender_name TEXT NOT NULL DEFAULT '',
+                        is_outgoing INTEGER NOT NULL DEFAULT 0,
+                        kind TEXT NOT NULL DEFAULT 'text',
+                        body TEXT NOT NULL DEFAULT '',
+                        file_name TEXT,
+                        file_size INTEGER,
+                        file_sha256 TEXT,
+                        local_path TEXT,
+                        transfer_state TEXT,
+                        transfer_progress REAL NOT NULL DEFAULT 0.0,
+                        created_at INTEGER NOT NULL,
+                        delivery_state TEXT NOT NULL DEFAULT 'sent',
+                        FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_conversations_updated
+                        ON conversations(updated_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_chat_messages_conv_time
+                        ON chat_messages(conversation_id, created_at ASC);
+
+                    INSERT INTO schema_version (version) VALUES (8);",
+                )
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        }
+
         Ok(())
     }
 
@@ -211,7 +280,8 @@ impl Storage {
         Ok(result)
     }
 
-    /// Inserts or updates a peer that has finished pairing.
+    /// Inserts or updates a peer that has finished pairing, preserving any
+    /// previously configured [`TrustTier`].
     ///
     /// # Errors
     /// [`CoreError::Storage`] when the write fails.
@@ -223,8 +293,415 @@ impl Storage {
     ) -> Result<(), CoreError> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO sync_pairs (peer_id, display_name, is_admin, protocol_version) VALUES (?1, ?2, ?3, 2)",
+                "INSERT INTO sync_pairs (peer_id, display_name, is_admin, protocol_version, trust_tier)
+                 VALUES (?1, ?2, ?3, 2, 'self_device')
+                 ON CONFLICT(peer_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    is_admin = excluded.is_admin,
+                    protocol_version = 2",
                 rusqlite::params![peer_id, display_name, is_admin as i32],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(())
+    }
+
+    /// Returns all paired peers along with their trust tier.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the query fails.
+    pub fn get_paired_peers_with_trust(&self) -> Result<Vec<PairedPeerRecord>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT peer_id, display_name, is_admin != 0, trust_tier
+                 FROM sync_pairs
+                 WHERE protocol_version >= 2
+                 ORDER BY display_name",
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        let rows = stmt
+            .query_map([], |row| {
+                let tier_str: String = row.get(3)?;
+                Ok(PairedPeerRecord {
+                    peer_id: row.get(0)?,
+                    display_name: row.get(1)?,
+                    is_admin: row.get(2)?,
+                    trust_tier: TrustTier::parse(&tier_str),
+                })
+            })
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row.map_err(|e| CoreError::Storage { msg: e.to_string() })?);
+        }
+        Ok(result)
+    }
+
+    /// Updates a paired peer's trust tier (`self_device` vs `friend`).
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the update fails.
+    pub fn set_peer_trust_tier(&self, peer_id: &str, tier: TrustTier) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "UPDATE sync_pairs SET trust_tier = ?2 WHERE peer_id = ?1",
+                rusqlite::params![peer_id, tier.as_str()],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(())
+    }
+
+    /// Reads a paired peer's configured trust tier (defaults to [`TrustTier::SelfDevice`]).
+    pub fn get_peer_trust_tier(&self, peer_id: &str) -> TrustTier {
+        self.conn
+            .query_row(
+                "SELECT trust_tier FROM sync_pairs WHERE peer_id = ?1",
+                rusqlite::params![peer_id],
+                |row| row.get::<_, String>(0),
+            )
+            .map(|raw| TrustTier::parse(&raw))
+            .unwrap_or(TrustTier::SelfDevice)
+    }
+
+    // ── Conversations & chat messages ─────────────────────────
+
+    /// Inserts or updates a conversation and its member peer list.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the write fails.
+    pub fn upsert_conversation(&self, conv: &Conversation) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO conversations (id, kind, title, created_at, updated_at, unread_count, last_message_preview)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE conversations.title END,
+                    updated_at = MAX(conversations.updated_at, excluded.updated_at)",
+                rusqlite::params![
+                    conv.id,
+                    conv.kind.as_str(),
+                    conv.title,
+                    conv.created_at,
+                    conv.updated_at,
+                    conv.unread_count,
+                    conv.last_message_preview,
+                ],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+
+        for peer_id in &conv.member_peer_ids {
+            if peer_id.trim().is_empty() {
+                continue;
+            }
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO conversation_members (conversation_id, peer_id, joined_at)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![conv.id, peer_id, conv.created_at],
+                )
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        }
+        Ok(())
+    }
+
+    /// Loads one conversation by ID, including its member peer IDs.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the query fails.
+    pub fn get_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<Conversation>, CoreError> {
+        let row = self.conn.query_row(
+            "SELECT id, kind, title, created_at, updated_at, unread_count, last_message_preview
+             FROM conversations WHERE id = ?1",
+            rusqlite::params![conversation_id],
+            |row| {
+                let kind_str: String = row.get(1)?;
+                Ok(Conversation {
+                    id: row.get(0)?,
+                    kind: ConversationKind::parse(&kind_str),
+                    title: row.get(2)?,
+                    member_peer_ids: Vec::new(),
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    unread_count: row.get(5)?,
+                    last_message_preview: row.get(6)?,
+                })
+            },
+        );
+        match row {
+            Ok(mut conv) => {
+                conv.member_peer_ids = self.conversation_members(&conv.id)?;
+                Ok(Some(conv))
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(CoreError::Storage { msg: e.to_string() }),
+        }
+    }
+
+    /// Lists all conversations ordered by most recently active first.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the query fails.
+    pub fn list_conversations(&self) -> Result<Vec<Conversation>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, kind, title, created_at, updated_at, unread_count, last_message_preview
+                 FROM conversations
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        let rows = stmt
+            .query_map([], |row| {
+                let kind_str: String = row.get(1)?;
+                Ok(Conversation {
+                    id: row.get(0)?,
+                    kind: ConversationKind::parse(&kind_str),
+                    title: row.get(2)?,
+                    member_peer_ids: Vec::new(),
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    unread_count: row.get(5)?,
+                    last_message_preview: row.get(6)?,
+                })
+            })
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            let mut conv = row.map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            conv.member_peer_ids = self.conversation_members(&conv.id)?;
+            list.push(conv);
+        }
+        Ok(list)
+    }
+
+    fn conversation_members(&self, conversation_id: &str) -> Result<Vec<String>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT peer_id FROM conversation_members
+                 WHERE conversation_id = ?1
+                 ORDER BY joined_at ASC, peer_id ASC",
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        let rows = stmt
+            .query_map(rusqlite::params![conversation_id], |row| row.get(0))
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        let mut members = Vec::new();
+        for row in rows {
+            members.push(row.map_err(|e| CoreError::Storage { msg: e.to_string() })?);
+        }
+        Ok(members)
+    }
+
+    /// Resets the unread counter on a conversation once the user opens it.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the update fails.
+    pub fn mark_conversation_read(&self, conversation_id: &str) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "UPDATE conversations SET unread_count = 0 WHERE id = ?1",
+                rusqlite::params![conversation_id],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(())
+    }
+
+    /// Persists a chat message idempotently (ignoring duplicate message IDs)
+    /// and updates the parent conversation's preview, timestamp, and unread count.
+    ///
+    /// Returns `true` when the message was newly inserted.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the write fails.
+    pub fn save_chat_message(
+        &self,
+        msg: &ChatMessage,
+        increment_unread: bool,
+    ) -> Result<bool, CoreError> {
+        let inserted = self
+            .conn
+            .execute(
+                "INSERT OR IGNORE INTO chat_messages (
+                    id, conversation_id, sender_peer_id, sender_name, is_outgoing,
+                    kind, body, file_name, file_size, file_sha256,
+                    local_path, transfer_state, transfer_progress, created_at, delivery_state
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                rusqlite::params![
+                    msg.id,
+                    msg.conversation_id,
+                    msg.sender_peer_id,
+                    msg.sender_name,
+                    msg.is_outgoing as i32,
+                    msg.kind.as_str(),
+                    msg.body,
+                    msg.file_name,
+                    msg.file_size,
+                    msg.file_sha256,
+                    msg.local_path,
+                    msg.transfer_state,
+                    msg.transfer_progress,
+                    msg.created_at,
+                    msg.delivery_state,
+                ],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+
+        if inserted == 0 {
+            return Ok(false);
+        }
+
+        let preview = match msg.kind {
+            MessageKind::Text => msg.body.chars().take(80).collect::<String>(),
+            MessageKind::Image => format!("[图片] {}", msg.file_name.as_deref().unwrap_or("图片")),
+            MessageKind::FileCopy => {
+                format!("[文件] {}", msg.file_name.as_deref().unwrap_or(&msg.body))
+            }
+        };
+        let unread_delta: i64 = if increment_unread && !msg.is_outgoing {
+            1
+        } else {
+            0
+        };
+        self.conn
+            .execute(
+                "UPDATE conversations
+                 SET updated_at = MAX(updated_at, ?2),
+                     last_message_preview = ?3,
+                     unread_count = unread_count + ?4
+                 WHERE id = ?1",
+                rusqlite::params![msg.conversation_id, msg.created_at, preview, unread_delta],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(true)
+    }
+
+    /// Loads messages for a conversation in chronological order (oldest to newest),
+    /// capped at the latest `limit` messages.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the query fails.
+    pub fn list_chat_messages(
+        &self,
+        conversation_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>, CoreError> {
+        let cap = limit.max(1) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, conversation_id, sender_peer_id, sender_name, is_outgoing != 0,
+                        kind, body, file_name, file_size, file_sha256,
+                        local_path, transfer_state, transfer_progress, created_at, delivery_state
+                 FROM (
+                     SELECT * FROM chat_messages
+                     WHERE conversation_id = ?1
+                     ORDER BY created_at DESC
+                     LIMIT ?2
+                 )
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![conversation_id, cap],
+                Self::map_chat_message,
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row.map_err(|e| CoreError::Storage { msg: e.to_string() })?);
+        }
+        Ok(messages)
+    }
+
+    /// Looks up a single chat message by its ID.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the query fails.
+    pub fn get_chat_message(&self, message_id: &str) -> Result<Option<ChatMessage>, CoreError> {
+        let row = self.conn.query_row(
+            "SELECT id, conversation_id, sender_peer_id, sender_name, is_outgoing != 0,
+                    kind, body, file_name, file_size, file_sha256,
+                    local_path, transfer_state, transfer_progress, created_at, delivery_state
+             FROM chat_messages WHERE id = ?1",
+            rusqlite::params![message_id],
+            Self::map_chat_message,
+        );
+        match row {
+            Ok(msg) => Ok(Some(msg)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(CoreError::Storage { msg: e.to_string() }),
+        }
+    }
+
+    fn map_chat_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
+        let kind_str: String = row.get(5)?;
+        Ok(ChatMessage {
+            id: row.get(0)?,
+            conversation_id: row.get(1)?,
+            sender_peer_id: row.get(2)?,
+            sender_name: row.get(3)?,
+            is_outgoing: row.get(4)?,
+            kind: MessageKind::parse(&kind_str),
+            body: row.get(6)?,
+            file_name: row.get(7)?,
+            file_size: row.get(8)?,
+            file_sha256: row.get(9)?,
+            local_path: row.get(10)?,
+            transfer_state: row.get(11)?,
+            transfer_progress: row.get(12)?,
+            created_at: row.get(13)?,
+            delivery_state: row.get(14)?,
+        })
+    }
+
+    /// Updates delivery state (`"pending"`, `"sent"`, `"delivered"`, `"failed"`).
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the update fails.
+    pub fn update_message_delivery(
+        &self,
+        message_id: &str,
+        delivery_state: &str,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "UPDATE chat_messages SET delivery_state = ?2 WHERE id = ?1",
+                rusqlite::params![message_id, delivery_state],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(())
+    }
+
+    /// Updates attachment transfer state, completion fraction, and optional local path.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the update fails.
+    pub fn update_message_transfer(
+        &self,
+        message_id: &str,
+        local_path: Option<&str>,
+        transfer_state: &str,
+        progress: f64,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "UPDATE chat_messages
+                 SET local_path = COALESCE(?2, local_path),
+                     transfer_state = ?3,
+                     transfer_progress = ?4
+                 WHERE id = ?1",
+                rusqlite::params![
+                    message_id,
+                    local_path,
+                    transfer_state,
+                    progress.clamp(0.0, 1.0)
+                ],
             )
             .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
         Ok(())
@@ -811,6 +1288,7 @@ fn content_hash(content: &ClipboardContent) -> String {
 #[cfg(test)]
 mod tests {
     use super::Storage;
+    use crate::chat::{ChatMessage, Conversation, ConversationKind, MessageKind, TrustTier};
 
     #[test]
     fn swiftdata_entries_are_imported_with_their_contents() {
@@ -923,5 +1401,87 @@ mod tests {
             .unwrap();
         let pairs = storage.get_paired_peers().unwrap();
         assert_eq!(pairs, vec![("legacy".into(), "New device".into(), true)]);
+    }
+
+    #[test]
+    fn trust_tier_survives_peer_updates_and_conversations_round_trip() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .save_paired_peer("peer-friend", "Bob Laptop", false)
+            .unwrap();
+        assert_eq!(
+            storage.get_peer_trust_tier("peer-friend"),
+            TrustTier::SelfDevice
+        );
+
+        storage
+            .set_peer_trust_tier("peer-friend", TrustTier::Friend)
+            .unwrap();
+        // Re-saving display name must preserve Friend isolation.
+        storage
+            .save_paired_peer("peer-friend", "Bob MacBook", false)
+            .unwrap();
+        assert_eq!(
+            storage.get_peer_trust_tier("peer-friend"),
+            TrustTier::Friend
+        );
+
+        let conv = Conversation {
+            id: "grp:team-1".into(),
+            kind: ConversationKind::Group,
+            title: "联调群".into(),
+            member_peer_ids: vec!["peer-friend".into(), "peer-self".into()],
+            created_at: 1000,
+            updated_at: 1000,
+            unread_count: 0,
+            last_message_preview: String::new(),
+        };
+        storage.upsert_conversation(&conv).unwrap();
+
+        let msg = ChatMessage {
+            id: "msg-1".into(),
+            conversation_id: conv.id.clone(),
+            sender_peer_id: "peer-friend".into(),
+            sender_name: "Bob MacBook".into(),
+            is_outgoing: false,
+            kind: MessageKind::FileCopy,
+            body: "demo.mp4".into(),
+            file_name: Some("demo.mp4".into()),
+            file_size: Some(12_345),
+            file_sha256: Some("abc123".into()),
+            local_path: None,
+            transfer_state: Some("receiving".into()),
+            transfer_progress: 0.25,
+            created_at: 2000,
+            delivery_state: "delivered".into(),
+        };
+        assert!(storage.save_chat_message(&msg, true).unwrap());
+        // Duplicate delivery is ignored idempotently.
+        assert!(!storage.save_chat_message(&msg, true).unwrap());
+
+        storage
+            .update_message_transfer("msg-1", Some("/tmp/demo.mp4"), "completed", 1.0)
+            .unwrap();
+
+        let loaded_conv = storage.get_conversation(&conv.id).unwrap().unwrap();
+        assert_eq!(loaded_conv.unread_count, 1);
+        assert_eq!(loaded_conv.last_message_preview, "[文件] demo.mp4");
+        assert_eq!(loaded_conv.member_peer_ids.len(), 2);
+
+        let msgs = storage.list_chat_messages(&conv.id, 50).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].local_path.as_deref(), Some("/tmp/demo.mp4"));
+        assert_eq!(msgs[0].transfer_state.as_deref(), Some("completed"));
+        assert!((msgs[0].transfer_progress - 1.0).abs() < 1e-6);
+
+        storage.mark_conversation_read(&conv.id).unwrap();
+        assert_eq!(
+            storage
+                .get_conversation(&conv.id)
+                .unwrap()
+                .unwrap()
+                .unread_count,
+            0
+        );
     }
 }

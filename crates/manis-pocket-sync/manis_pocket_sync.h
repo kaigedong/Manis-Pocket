@@ -14,6 +14,9 @@ constexpr static const uintptr_t MAX_CLIPBOARD_TEXT_BYTES = (512 * 1024);
 /// `network.rs`): 10 MiB of bytes becomes ~13.3 MiB of base64 plus the envelope.
 constexpr static const uintptr_t MAX_CLIPBOARD_IMAGE_BYTES = ((10 * 1024) * 1024);
 
+/// Chunk size used when streaming file copies peer-to-peer (256 KiB).
+constexpr static const uintptr_t CHAT_FILE_CHUNK_BYTES = (256 * 1024);
+
 /// Fixed listen port for reliable reconnection.
 constexpr static const uint16_t LISTEN_PORT = 31774;
 

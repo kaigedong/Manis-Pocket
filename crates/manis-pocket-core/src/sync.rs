@@ -1,13 +1,63 @@
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use manis_pocket_sync::register::{ClipboardValue, SHAREABLE_IMAGE_MIME};
-use manis_pocket_sync::{NetworkManager, SharedState, SyncCommand, SyncEvent, SyncState};
+use manis_pocket_sync::{
+    ChatEnvelope, NetworkManager, SharedState, SyncCommand, SyncEvent, SyncState,
+};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
+use crate::chat::{
+    ChatMessage, ChatSyncEvent, Conversation, ConversationKind, MessageKind, dm_conversation_id,
+    sanitize_file_name,
+};
 use crate::model::{ClipboardContent, ClipboardItem, CoreError};
 use crate::platform::ClipboardObserver;
+use crate::storage::Storage;
+
+/// Callback invoked whenever incoming P2P chat or file-transfer state changes.
+pub type ChatListener = Arc<dyn Fn(ChatSyncEvent) + Send + Sync>;
+
+/// Startup configuration for [`SyncEngine`].
+pub struct SyncEngineConfig {
+    /// Human-readable name advertised to peers.
+    pub device_name: String,
+    /// Stable device identifier.
+    pub device_id: String,
+    /// Platform clipboard/pairing event observer.
+    pub observer: Arc<dyn ClipboardObserver>,
+    /// Persisted Ed25519 keypair bytes for stable libp2p peer ID.
+    pub stored_keypair: Option<Vec<u8>>,
+    /// All paired peer IDs (both `self_device` and `friend`).
+    pub initial_paired_peer_ids: Vec<String>,
+    /// Subset of paired peer IDs permitted to sync clipboards (`self_device` only).
+    pub initial_clipboard_peer_ids: Vec<String>,
+    /// Optional path to persist clipboard register state.
+    pub clipboard_store: Option<PathBuf>,
+    /// Shared SQLite storage used to persist incoming chat & file transfers.
+    pub storage: Arc<Mutex<Storage>>,
+    /// Directory where received chat images & file copies are stored.
+    pub downloads_dir: PathBuf,
+    /// Shared listener slot notified on chat/transfer changes.
+    pub chat_listener: Arc<Mutex<Option<ChatListener>>>,
+}
+
+/// Tracks an in-progress incoming chunked file transfer on disk.
+struct InboundFileAssembly {
+    part_path: PathBuf,
+    downloads_dir: PathBuf,
+    file_name: String,
+    expected_size: u64,
+    expected_sha256: String,
+    chunk_size: u32,
+    total_chunks: u32,
+    received_chunks: u32,
+    received_bytes: u64,
+}
 
 /// P2P sync engine wrapping manis-pocket-sync's NetworkManager.
 /// Routes all events through the platform's `ClipboardObserver` implementation.
@@ -18,34 +68,65 @@ pub struct SyncEngine {
     command_tx: mpsc::UnboundedSender<SyncCommand>,
     #[allow(dead_code)]
     observer: Arc<dyn ClipboardObserver>,
+    /// Local libp2p peer ID derived from the persisted Ed25519 keypair.
+    local_peer_id: String,
     /// Live set of currently connected peer IDs (updated from events).
-    connected_peers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    connected_peers: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl SyncEngine {
     /// Create and start the sync engine.
     /// Spawns a background thread with its own tokio runtime for the libp2p network.
-    /// `keypair_bytes` is persisted between restarts for stable peer ID.
-    pub fn start(
-        device_name: &str,
-        device_id: &str,
-        observer: Arc<dyn ClipboardObserver>,
-        stored_keypair: Option<Vec<u8>>,
-        initial_paired_peer_ids: Vec<String>,
-        clipboard_store: Option<PathBuf>,
-    ) -> Result<(Self, Vec<u8>), CoreError> {
-        let sync_state = SyncState::new(device_name, device_id).map_err(|e| CoreError::Sync {
+    pub fn start(config: SyncEngineConfig) -> Result<(Self, Vec<u8>), CoreError> {
+        let SyncEngineConfig {
+            device_name,
+            device_id,
+            observer,
+            stored_keypair,
+            initial_paired_peer_ids,
+            initial_clipboard_peer_ids,
+            clipboard_store,
+            storage,
+            downloads_dir,
+            chat_listener,
+        } = config;
+
+        let local_key = if let Some(ref bytes) = stored_keypair {
+            libp2p::identity::Keypair::from_protobuf_encoding(bytes).map_err(|e| {
+                CoreError::Sync {
+                    msg: format!("Invalid stored keypair: {}", e),
+                }
+            })?
+        } else {
+            libp2p::identity::Keypair::generate_ed25519()
+        };
+        let local_peer_id = libp2p::PeerId::from(local_key.public()).to_string();
+        let keypair_bytes = local_key
+            .to_protobuf_encoding()
+            .map_err(|e| CoreError::Sync {
+                msg: format!("Failed to encode keypair: {}", e),
+            })?;
+
+        let sync_state = SyncState::new(&device_name, &device_id).map_err(|e| CoreError::Sync {
             msg: format!("Failed to create sync state: {:?}", e),
         })?;
-        let state = Arc::new(std::sync::Mutex::new(sync_state));
+        let state = Arc::new(Mutex::new(sync_state));
         let obs = observer.clone();
 
-        let connected = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let connected = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let connected_clone = connected.clone();
+        let inbound_files: Arc<Mutex<HashMap<String, InboundFileAssembly>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
-        // Register the unified event callback — dispatches to observer trait methods
+        // Register the unified event callback — dispatches clipboard events to
+        // `ClipboardObserver` and persists/notifies chat & file transfer events.
         {
             let obs = observer.clone();
+            let storage = storage.clone();
+            let downloads_dir = downloads_dir.clone();
+            let chat_listener = chat_listener.clone();
+            let local_peer_id_cb = local_peer_id.clone();
+            let inbound_files = inbound_files.clone();
             state
                 .lock()
                 .unwrap()
@@ -169,26 +250,125 @@ impl SyncEngine {
                             } => {
                                 obs.on_file_download_complete(request_id, file_path, success);
                             }
+                            SyncEvent::ChatMessageReceived {
+                                peer_id,
+                                envelope,
+                                inline_b64,
+                            } => {
+                                handle_incoming_chat_message(
+                                    &storage,
+                                    &downloads_dir,
+                                    &inbound_files,
+                                    &local_peer_id_cb,
+                                    &peer_id,
+                                    *envelope,
+                                    inline_b64,
+                                    &chat_listener,
+                                );
+                            }
+                            SyncEvent::ChatGroupSynced {
+                                peer_id,
+                                conversation_id,
+                                title,
+                                member_peer_ids,
+                                created_at,
+                            } => {
+                                handle_incoming_group_sync(
+                                    &storage,
+                                    &local_peer_id_cb,
+                                    &peer_id,
+                                    conversation_id,
+                                    title,
+                                    member_peer_ids,
+                                    created_at,
+                                    &chat_listener,
+                                );
+                            }
+                            SyncEvent::ChatDeliveryUpdated {
+                                message_id,
+                                delivered,
+                                ..
+                            } => {
+                                let state_str = if delivered { "delivered" } else { "failed" };
+                                if let Ok(guard) = storage.lock() {
+                                    let _ = guard.update_message_delivery(&message_id, state_str);
+                                }
+                                notify_chat(
+                                    &chat_listener,
+                                    ChatSyncEvent::DeliveryUpdated {
+                                        message_id,
+                                        delivered,
+                                    },
+                                );
+                            }
+                            SyncEvent::ChatFileChunkReceived {
+                                message_id,
+                                chunk_index,
+                                total_chunks,
+                                data_b64,
+                                ..
+                            } => {
+                                handle_incoming_chat_file_chunk(
+                                    &storage,
+                                    &inbound_files,
+                                    &message_id,
+                                    chunk_index,
+                                    total_chunks,
+                                    &data_b64,
+                                    &chat_listener,
+                                );
+                            }
+                            SyncEvent::ChatTransferProgress {
+                                message_id,
+                                transferred_bytes,
+                                total_bytes,
+                                ..
+                            } => {
+                                let progress = if total_bytes == 0 {
+                                    1.0
+                                } else {
+                                    (transferred_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
+                                };
+                                if let Ok(guard) = storage.lock() {
+                                    let _ = guard.update_message_transfer(
+                                        &message_id,
+                                        None,
+                                        "sending",
+                                        progress,
+                                    );
+                                }
+                                notify_chat(
+                                    &chat_listener,
+                                    ChatSyncEvent::TransferUpdated { message_id },
+                                );
+                            }
+                            SyncEvent::ChatTransferComplete {
+                                message_id,
+                                success,
+                                ..
+                            } => {
+                                if let Ok(guard) = storage.lock() {
+                                    let _ = guard.update_message_transfer(
+                                        &message_id,
+                                        None,
+                                        if success { "completed" } else { "failed" },
+                                        if success { 1.0 } else { 0.0 },
+                                    );
+                                    let _ = guard.update_message_delivery(
+                                        &message_id,
+                                        if success { "delivered" } else { "failed" },
+                                    );
+                                }
+                                notify_chat(
+                                    &chat_listener,
+                                    ChatSyncEvent::TransferUpdated { message_id },
+                                );
+                            }
                         }
                     }
                 }));
         }
 
-        // Spawn the network manager in a background thread
-        let local_key = if let Some(ref bytes) = stored_keypair {
-            libp2p::identity::Keypair::from_protobuf_encoding(bytes).map_err(|e| {
-                CoreError::Sync {
-                    msg: format!("Invalid stored keypair: {}", e),
-                }
-            })?
-        } else {
-            libp2p::identity::Keypair::generate_ed25519()
-        };
-        let keypair_bytes = local_key
-            .to_protobuf_encoding()
-            .map_err(|e| CoreError::Sync {
-                msg: format!("Failed to encode keypair: {}", e),
-            })?;
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let net_state = state.clone();
         let startup_observer = obs.clone();
@@ -220,8 +400,9 @@ impl SyncEngine {
                     return;
                 }
             };
-            // Restore paired peers so incoming sync messages aren't dropped after restart.
+            // Restore paired peers & clipboard-allowed subset before pumping events.
             mgr.set_initial_paired_peers(initial_paired_peer_ids);
+            mgr.set_initial_clipboard_peers(initial_clipboard_peer_ids);
             rt.block_on(mgr.run());
         });
 
@@ -235,10 +416,16 @@ impl SyncEngine {
                 state,
                 command_tx,
                 observer: obs,
+                local_peer_id,
                 connected_peers: connected,
             },
             keypair_bytes,
         ))
+    }
+
+    /// Returns this device's libp2p peer ID.
+    pub fn local_peer_id(&self) -> &str {
+        &self.local_peer_id
     }
 
     /// Stop the sync engine.
@@ -302,6 +489,62 @@ impl SyncEngine {
     pub fn unpair(&self, peer_id: &str) {
         self.send(SyncCommand::Unpair {
             peer_id: peer_id.to_string(),
+        });
+    }
+
+    /// Updates whether automatic clipboard synchronization is permitted for `peer_id`.
+    pub fn set_clipboard_sync_allowed(&self, peer_id: &str, allowed: bool) {
+        self.send(SyncCommand::SetClipboardSyncAllowed {
+            peer_id: peer_id.to_string(),
+            allowed,
+        });
+    }
+
+    // ── Multi-device chat & file copies ───────────────────────────
+
+    /// Sends a text or inline-image chat message to `target_peers`.
+    pub fn send_chat_message(
+        &self,
+        target_peers: Vec<String>,
+        envelope: ChatEnvelope,
+        inline_bytes: Option<Vec<u8>>,
+    ) {
+        self.send(SyncCommand::SendChatMessage {
+            target_peers,
+            envelope,
+            inline_bytes,
+        });
+    }
+
+    /// Announces a newly created group conversation to its members.
+    pub fn send_group_sync(
+        &self,
+        target_peers: Vec<String>,
+        conversation_id: String,
+        title: String,
+        member_peer_ids: Vec<String>,
+        created_at: i64,
+    ) {
+        self.send(SyncCommand::SendGroupSync {
+            target_peers,
+            conversation_id,
+            title,
+            member_peer_ids,
+            created_at,
+        });
+    }
+
+    /// Streams a file copy in 256 KiB chunks to `target_peers`.
+    pub fn send_chat_file(
+        &self,
+        target_peers: Vec<String>,
+        envelope: ChatEnvelope,
+        source_path: PathBuf,
+    ) {
+        self.send(SyncCommand::SendChatFile {
+            target_peers,
+            envelope,
+            source_path,
         });
     }
 
@@ -524,6 +767,351 @@ impl SyncEngine {
             .map(|dt| dt.timestamp_millis())
             .unwrap_or(0)
     }
+}
+
+fn notify_chat(listener: &Arc<Mutex<Option<ChatListener>>>, event: ChatSyncEvent) {
+    if let Ok(guard) = listener.lock()
+        && let Some(cb) = guard.as_ref()
+    {
+        cb(event);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_incoming_chat_message(
+    storage: &Arc<Mutex<Storage>>,
+    downloads_dir: &Path,
+    inbound_files: &Arc<Mutex<HashMap<String, InboundFileAssembly>>>,
+    local_peer_id: &str,
+    peer_id: &str,
+    envelope: ChatEnvelope,
+    inline_b64: Option<String>,
+    chat_listener: &Arc<Mutex<Option<ChatListener>>>,
+) {
+    let kind = ConversationKind::parse(&envelope.conversation_kind);
+    let conversation_id = match kind {
+        ConversationKind::Direct => dm_conversation_id(local_peer_id, peer_id),
+        ConversationKind::Group => envelope.conversation_id.clone(),
+    };
+    let mut members: Vec<String> = envelope
+        .member_peer_ids
+        .into_iter()
+        .filter(|id| !id.trim().is_empty() && id != local_peer_id)
+        .collect();
+    if !members.iter().any(|id| id == peer_id) {
+        members.push(peer_id.to_string());
+    }
+    let title = match kind {
+        ConversationKind::Direct => {
+            if envelope.sender_name.trim().is_empty() {
+                peer_id.to_string()
+            } else {
+                envelope.sender_name.clone()
+            }
+        }
+        ConversationKind::Group => {
+            if envelope.conversation_title.trim().is_empty() {
+                "多端群聊".to_string()
+            } else {
+                envelope.conversation_title.clone()
+            }
+        }
+    };
+
+    let msg_kind = MessageKind::parse(&envelope.kind);
+    let mut local_path: Option<String> = None;
+    let mut file_name: Option<String> = None;
+    let mut file_size: Option<i64> = None;
+    let mut file_sha256: Option<String> = None;
+    let mut transfer_state: Option<String> = None;
+    let mut transfer_progress = 0.0_f64;
+
+    if msg_kind == MessageKind::Image
+        && let Some(b64) = inline_b64
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64)
+    {
+        let _ = std::fs::create_dir_all(downloads_dir);
+        let safe_name = sanitize_file_name(
+            envelope
+                .file_meta
+                .as_ref()
+                .map(|m| m.file_name.as_str())
+                .unwrap_or("image.png"),
+        );
+        let dest = unique_download_path(downloads_dir, &safe_name);
+        if std::fs::write(&dest, &bytes).is_ok() {
+            local_path = Some(dest.to_string_lossy().to_string());
+            file_name = Some(safe_name);
+            file_size = Some(bytes.len() as i64);
+            transfer_state = Some("completed".to_string());
+            transfer_progress = 1.0;
+        }
+    } else if msg_kind == MessageKind::FileCopy
+        && let Some(meta) = envelope.file_meta
+    {
+        let safe_name = sanitize_file_name(&meta.file_name);
+        file_name = Some(safe_name.clone());
+        file_size = Some(meta.file_size as i64);
+        file_sha256 = Some(meta.sha256.clone());
+
+        let _ = std::fs::create_dir_all(downloads_dir);
+        if meta.file_size == 0 {
+            let dest = unique_download_path(downloads_dir, &safe_name);
+            if std::fs::write(&dest, []).is_ok() {
+                local_path = Some(dest.to_string_lossy().to_string());
+                transfer_state = Some("completed".to_string());
+                transfer_progress = 1.0;
+            } else {
+                transfer_state = Some("failed".to_string());
+            }
+        } else {
+            let part_path = downloads_dir.join(format!("{}.part", envelope.message_id));
+            transfer_state = Some("receiving".to_string());
+            if let Ok(mut map) = inbound_files.lock() {
+                map.insert(
+                    envelope.message_id.clone(),
+                    InboundFileAssembly {
+                        part_path,
+                        downloads_dir: downloads_dir.to_path_buf(),
+                        file_name: safe_name,
+                        expected_size: meta.file_size,
+                        expected_sha256: meta.sha256,
+                        chunk_size: meta.chunk_size.max(1),
+                        total_chunks: meta.total_chunks.max(1),
+                        received_chunks: 0,
+                        received_bytes: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    let conv = Conversation {
+        id: conversation_id.clone(),
+        kind,
+        title,
+        member_peer_ids: members,
+        created_at: envelope.created_at,
+        updated_at: envelope.created_at,
+        unread_count: 0,
+        last_message_preview: String::new(),
+    };
+    let msg = ChatMessage {
+        id: envelope.message_id.clone(),
+        conversation_id: conversation_id.clone(),
+        sender_peer_id: peer_id.to_string(),
+        sender_name: envelope.sender_name,
+        is_outgoing: false,
+        kind: msg_kind,
+        body: envelope.body,
+        file_name,
+        file_size,
+        file_sha256,
+        local_path,
+        transfer_state,
+        transfer_progress,
+        created_at: envelope.created_at,
+        delivery_state: "delivered".to_string(),
+    };
+
+    if let Ok(guard) = storage.lock() {
+        let _ = guard.upsert_conversation(&conv);
+        let _ = guard.save_chat_message(&msg, true);
+    }
+
+    notify_chat(
+        chat_listener,
+        ChatSyncEvent::MessageReceived {
+            conversation_id,
+            message_id: envelope.message_id,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_incoming_group_sync(
+    storage: &Arc<Mutex<Storage>>,
+    local_peer_id: &str,
+    peer_id: &str,
+    conversation_id: String,
+    title: String,
+    member_peer_ids: Vec<String>,
+    created_at: i64,
+    chat_listener: &Arc<Mutex<Option<ChatListener>>>,
+) {
+    let mut members: Vec<String> = member_peer_ids
+        .into_iter()
+        .filter(|id| !id.trim().is_empty() && id != local_peer_id)
+        .collect();
+    if !members.iter().any(|id| id == peer_id) {
+        members.push(peer_id.to_string());
+    }
+    let conv = Conversation {
+        id: conversation_id.clone(),
+        kind: ConversationKind::Group,
+        title: if title.trim().is_empty() {
+            "多端群聊".to_string()
+        } else {
+            title
+        },
+        member_peer_ids: members,
+        created_at,
+        updated_at: created_at,
+        unread_count: 0,
+        last_message_preview: String::new(),
+    };
+    if let Ok(guard) = storage.lock() {
+        let _ = guard.upsert_conversation(&conv);
+    }
+    notify_chat(
+        chat_listener,
+        ChatSyncEvent::GroupSynced { conversation_id },
+    );
+}
+
+fn handle_incoming_chat_file_chunk(
+    storage: &Arc<Mutex<Storage>>,
+    inbound_files: &Arc<Mutex<HashMap<String, InboundFileAssembly>>>,
+    message_id: &str,
+    chunk_index: u32,
+    total_chunks: u32,
+    data_b64: &str,
+    chat_listener: &Arc<Mutex<Option<ChatListener>>>,
+) {
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data_b64) else {
+        return;
+    };
+
+    let finish_info = {
+        let Ok(mut map) = inbound_files.lock() else {
+            return;
+        };
+        let Some(assembly) = map.get_mut(message_id) else {
+            return;
+        };
+        let offset = u64::from(chunk_index) * u64::from(assembly.chunk_size);
+        let write_ok = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&assembly.part_path)
+            .and_then(|mut file| {
+                file.seek(SeekFrom::Start(offset))?;
+                file.write_all(&bytes)
+            })
+            .is_ok();
+
+        if !write_ok {
+            let part = assembly.part_path.clone();
+            map.remove(message_id);
+            let _ = std::fs::remove_file(part);
+            Some(Err("write failed"))
+        } else {
+            assembly.received_chunks += 1;
+            assembly.received_bytes =
+                (assembly.received_bytes + bytes.len() as u64).min(assembly.expected_size);
+            let target_chunks = assembly.total_chunks.max(total_chunks);
+            if assembly.received_chunks >= target_chunks {
+                let done = map.remove(message_id).expect("assembly present");
+                Some(Ok((done, 1.0)))
+            } else {
+                let progress = if assembly.expected_size == 0 {
+                    1.0
+                } else {
+                    (assembly.received_bytes as f64 / assembly.expected_size as f64)
+                        .clamp(0.0, 0.99)
+                };
+                if let Ok(guard) = storage.lock() {
+                    let _ = guard.update_message_transfer(message_id, None, "receiving", progress);
+                }
+                None
+            }
+        }
+    };
+
+    if let Some(result) = finish_info {
+        match result {
+            Ok((done, _)) => {
+                let hash_matches = sha256_file(&done.part_path)
+                    .map(|actual| done.expected_sha256.is_empty() || actual == done.expected_sha256)
+                    .unwrap_or(false);
+                if hash_matches {
+                    let final_path = unique_download_path(&done.downloads_dir, &done.file_name);
+                    if std::fs::rename(&done.part_path, &final_path).is_ok() {
+                        let path_str = final_path.to_string_lossy().to_string();
+                        if let Ok(guard) = storage.lock() {
+                            let _ = guard.update_message_transfer(
+                                message_id,
+                                Some(&path_str),
+                                "completed",
+                                1.0,
+                            );
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&done.part_path);
+                        if let Ok(guard) = storage.lock() {
+                            let _ = guard.update_message_transfer(message_id, None, "failed", 0.0);
+                        }
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&done.part_path);
+                    if let Ok(guard) = storage.lock() {
+                        let _ = guard.update_message_transfer(message_id, None, "failed", 0.0);
+                    }
+                }
+            }
+            Err(_) => {
+                if let Ok(guard) = storage.lock() {
+                    let _ = guard.update_message_transfer(message_id, None, "failed", 0.0);
+                }
+            }
+        }
+    }
+
+    notify_chat(
+        chat_listener,
+        ChatSyncEvent::TransferUpdated {
+            message_id: message_id.to_string(),
+        },
+    );
+}
+
+/// Computes the lowercase hex SHA-256 digest of a file on disk in streaming chunks.
+pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Picks a non-colliding path inside `dir` for a received attachment filename.
+pub(crate) fn unique_download_path(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(file_name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = path.extension().and_then(|s| s.to_str());
+    for n in 1..10_000 {
+        let next_name = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let next = dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{}-{file_name}", uuid::Uuid::new_v4()))
 }
 
 #[cfg(test)]

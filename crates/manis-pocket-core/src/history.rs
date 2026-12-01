@@ -1,12 +1,21 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use manis_pocket_sync::{CHAT_FILE_CHUNK_BYTES, ChatEnvelope, ChatFileMeta};
+
+use crate::chat::{
+    ChatMessage, Conversation, ConversationKind, MessageKind, TrustTier, dm_conversation_id,
+    sanitize_file_name,
+};
 use crate::model::{ClipboardContent, ClipboardItem, CoreError, SearchMode, SearchResult, SortBy};
 use crate::platform::ClipboardObserver;
 use crate::search::SearchEngine;
 use crate::sort::sort_items;
 use crate::storage::Storage;
-use crate::sync::SyncEngine;
+use crate::sync::{ChatListener, SyncEngine, SyncEngineConfig, sha256_file};
+
+/// Maximum image payload sent inline inside a single chat message (4 MiB).
+const MAX_INLINE_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Central coordinator for clipboard history management.
 /// Owns persistence (Storage), sync (SyncEngine), and search/sort.
@@ -20,9 +29,11 @@ use crate::sync::SyncEngine;
 /// - A device belongs to at most one group; must leave before joining another.
 #[derive(uniffi::Object)]
 pub struct HistoryManager {
-    storage: Mutex<Storage>,
+    storage: Arc<Mutex<Storage>>,
     sync_engine: Mutex<Option<SyncEngine>>,
     clipboard_state_path: Option<PathBuf>,
+    downloads_dir: PathBuf,
+    chat_listener: Arc<Mutex<Option<ChatListener>>>,
 }
 
 #[uniffi::export]
@@ -34,15 +45,24 @@ impl HistoryManager {
     /// [`CoreError::Storage`] when the database cannot be opened or migrated.
     pub fn new(db_path: String) -> Result<Self, CoreError> {
         let storage = Storage::open(&db_path)?;
-        let clipboard_state_path = if db_path.is_empty() || db_path == ":memory:" {
-            None
+        let (clipboard_state_path, downloads_dir) = if db_path.is_empty() || db_path == ":memory:" {
+            let dir = std::env::temp_dir()
+                .join(format!("manis-pocket-downloads-{}", uuid::Uuid::new_v4()));
+            (None, dir)
         } else {
-            Some(PathBuf::from(&db_path).with_extension("clipboard-state.json"))
+            let db = PathBuf::from(&db_path);
+            let dir = db
+                .parent()
+                .map(|p| p.join("downloads"))
+                .unwrap_or_else(|| PathBuf::from("downloads"));
+            (Some(db.with_extension("clipboard-state.json")), dir)
         };
         Ok(HistoryManager {
-            storage: Mutex::new(storage),
+            storage: Arc::new(Mutex::new(storage)),
             sync_engine: Mutex::new(None),
             clipboard_state_path,
+            downloads_dir,
+            chat_listener: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -359,29 +379,36 @@ impl HistoryManager {
         device_id: String,
         observer: Arc<dyn ClipboardObserver>,
     ) -> Result<(), CoreError> {
-        let stored_keypair = self
-            .storage
-            .lock()
-            .map_err(|e| CoreError::Storage { msg: e.to_string() })?
-            .get_config("libp2p_keypair");
-        // Load persisted paired peer IDs so the engine can restore the in-memory
-        // paired set (otherwise sync messages from them get dropped after restart).
-        let initial_paired_peer_ids: Vec<String> = self
-            .storage
-            .lock()
-            .map_err(|e| CoreError::Storage { msg: e.to_string() })
-            .ok()
-            .and_then(|s| s.get_paired_peers().ok())
-            .map(|peers| peers.into_iter().map(|(id, _, _)| id).collect())
-            .unwrap_or_default();
-        let (engine, keypair_bytes) = SyncEngine::start(
-            &device_name,
-            &device_id,
+        let (stored_keypair, paired_records) = {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            let keypair = storage.get_config("libp2p_keypair");
+            let peers = storage.get_paired_peers_with_trust().unwrap_or_default();
+            (keypair, peers)
+        };
+        // Load persisted paired peer IDs so the engine restores both the general
+        // paired set (chat/files/redial) and the clipboard-authorized subset (`self_device` only).
+        let initial_paired_peer_ids: Vec<String> =
+            paired_records.iter().map(|p| p.peer_id.clone()).collect();
+        let initial_clipboard_peer_ids: Vec<String> = paired_records
+            .iter()
+            .filter(|p| p.trust_tier.allows_clipboard_sync())
+            .map(|p| p.peer_id.clone())
+            .collect();
+        let (engine, keypair_bytes) = SyncEngine::start(SyncEngineConfig {
+            device_name,
+            device_id,
             observer,
             stored_keypair,
             initial_paired_peer_ids,
-            self.clipboard_state_path.clone(),
-        )?;
+            initial_clipboard_peer_ids,
+            clipboard_store: self.clipboard_state_path.clone(),
+            storage: self.storage.clone(),
+            downloads_dir: self.downloads_dir.clone(),
+            chat_listener: self.chat_listener.clone(),
+        })?;
         self.storage
             .lock()
             .map_err(|e| CoreError::Storage { msg: e.to_string() })?
@@ -555,8 +582,9 @@ impl HistoryManager {
 
     // ── Peer management (persisted in Rust, UI just displays) ─
 
-    /// Get all paired peers with their metadata (ID, name, admin status, online status).
-    /// Returns JSON strings — each is `{"peerId":..., "displayName":..., "isAdmin":..., "isOnline":...}`.
+    /// Get all paired peers with their metadata (ID, name, admin status, online status, trust tier).
+    /// Returns JSON strings — each is
+    /// `{"peerId":..., "displayName":..., "isAdmin":..., "isOnline":..., "trustTier":...}`.
     pub fn get_paired_peers(&self) -> Vec<String> {
         // The storage behind the lock is plain SQLite state, so a poisoned lock is
         // still safe to read; taking the app down over it would lose the session.
@@ -564,25 +592,26 @@ impl HistoryManager {
             .storage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let db_peers = storage.get_paired_peers().unwrap_or_default();
+        let db_peers = storage.get_paired_peers_with_trust().unwrap_or_default();
         // Online status comes from live NetworkManager state, not cached DB column
         drop(storage);
         db_peers
             .into_iter()
-            .map(|(peer_id, display_name, is_admin)| {
+            .map(|peer| {
                 let is_online = if let Ok(guard) = self.sync_engine.lock() {
                     guard
                         .as_ref()
-                        .map(|e| e.is_peer_connected(&peer_id))
+                        .map(|e| e.is_peer_connected(&peer.peer_id))
                         .unwrap_or(false)
                 } else {
                     false
                 };
                 serde_json::to_string(&serde_json::json!({
-                    "peerId": peer_id,
-                    "displayName": display_name,
-                    "isAdmin": is_admin,
-                    "isOnline": is_online
+                    "peerId": peer.peer_id,
+                    "displayName": peer.display_name,
+                    "isAdmin": peer.is_admin,
+                    "isOnline": is_online,
+                    "trustTier": peer.trust_tier.as_str(),
                 }))
                 .unwrap_or_default()
             })
@@ -621,6 +650,480 @@ impl HistoryManager {
             }
             Err(e) => log::error!("Failed to lock storage for remove_paired_peer: {}", e),
         }
+    }
+}
+
+/// Rust-only APIs for multi-device chat, groups, file copies, and trust-tier isolation.
+impl HistoryManager {
+    /// Registers a listener invoked whenever incoming chat messages or transfer
+    /// progress change in the background sync engine.
+    pub fn set_chat_listener(&self, listener: ChatListener) {
+        if let Ok(mut slot) = self.chat_listener.lock() {
+            *slot = Some(listener);
+        }
+    }
+
+    /// Returns the local device's libp2p peer ID when available from either the
+    /// running sync engine or the persisted Ed25519 keypair in SQLite.
+    pub fn local_peer_id(&self) -> Option<String> {
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            return Some(engine.local_peer_id().to_string());
+        }
+        let keypair_bytes = self
+            .storage
+            .lock()
+            .ok()
+            .and_then(|s| s.get_config("libp2p_keypair"))?;
+        let keypair = libp2p::identity::Keypair::from_protobuf_encoding(&keypair_bytes).ok()?;
+        Some(libp2p::PeerId::from(keypair.public()).to_string())
+    }
+
+    /// Returns the directory where received chat attachments and file copies are saved.
+    pub fn downloads_dir(&self) -> &Path {
+        &self.downloads_dir
+    }
+
+    /// Updates a paired peer's trust tier (`self_device` vs `friend`) in SQLite and
+    /// immediately applies the clipboard-isolation boundary in the running sync engine.
+    pub fn set_peer_trust_tier(&self, peer_id: &str, tier: TrustTier) -> Result<(), CoreError> {
+        {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            storage.set_peer_trust_tier(peer_id, tier)?;
+        }
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.set_clipboard_sync_allowed(peer_id, tier.allows_clipboard_sync());
+        }
+        Ok(())
+    }
+
+    /// Reads the persisted trust tier of `peer_id`.
+    pub fn get_peer_trust_tier(&self, peer_id: &str) -> Result<TrustTier, CoreError> {
+        let storage = self
+            .storage
+            .lock()
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(storage.get_peer_trust_tier(peer_id))
+    }
+
+    /// Lists all direct and group conversations ordered by most recent activity first.
+    pub fn list_conversations(&self) -> Result<Vec<Conversation>, CoreError> {
+        let storage = self
+            .storage
+            .lock()
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        storage.list_conversations()
+    }
+
+    /// Loads a single conversation by ID.
+    pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, CoreError> {
+        let storage = self
+            .storage
+            .lock()
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        storage.get_conversation(id)
+    }
+
+    /// Finds or creates the deterministic 1:1 direct conversation with `remote_peer_id`.
+    pub fn ensure_dm_conversation(
+        &self,
+        remote_peer_id: &str,
+        remote_name: &str,
+    ) -> Result<Conversation, CoreError> {
+        let trimmed_peer = remote_peer_id.trim();
+        if trimmed_peer.is_empty() {
+            return Err(CoreError::InvalidArg {
+                msg: "remote_peer_id cannot be empty".into(),
+            });
+        }
+        let local_id = self.local_peer_id().unwrap_or_else(|| "local".to_string());
+        let id = dm_conversation_id(&local_id, trimmed_peer);
+        let now = chrono::Utc::now().timestamp_millis();
+        let title = if remote_name.trim().is_empty() {
+            trimmed_peer.to_string()
+        } else {
+            remote_name.trim().to_string()
+        };
+        let storage = self
+            .storage
+            .lock()
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        if let Some(existing) = storage.get_conversation(&id)? {
+            return Ok(existing);
+        }
+        let conv = Conversation {
+            id: id.clone(),
+            kind: ConversationKind::Direct,
+            title,
+            member_peer_ids: vec![trimmed_peer.to_string()],
+            created_at: now,
+            updated_at: now,
+            unread_count: 0,
+            last_message_preview: String::new(),
+        };
+        storage.upsert_conversation(&conv)?;
+        Ok(conv)
+    }
+
+    /// Creates a multi-device group conversation, persists it locally, and announces it
+    /// to every selected member peer when the sync engine is running.
+    pub fn create_group_conversation(
+        &self,
+        title: &str,
+        member_peer_ids: Vec<String>,
+    ) -> Result<Conversation, CoreError> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err(CoreError::InvalidArg {
+                msg: "group title cannot be empty".into(),
+            });
+        }
+        let local_id = self.local_peer_id();
+        let mut unique_members: Vec<String> = Vec::new();
+        for peer in member_peer_ids {
+            let trimmed = peer.trim();
+            if trimmed.is_empty() || local_id.as_deref() == Some(trimmed) {
+                continue;
+            }
+            if !unique_members.iter().any(|existing| existing == trimmed) {
+                unique_members.push(trimmed.to_string());
+            }
+        }
+        if unique_members.is_empty() {
+            return Err(CoreError::InvalidArg {
+                msg: "group requires at least one remote peer".into(),
+            });
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let conv = Conversation {
+            id: format!("grp:{}", uuid::Uuid::new_v4()),
+            kind: ConversationKind::Group,
+            title: clean_title.to_string(),
+            member_peer_ids: unique_members.clone(),
+            created_at: now,
+            updated_at: now,
+            unread_count: 0,
+            last_message_preview: String::new(),
+        };
+        {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            storage.upsert_conversation(&conv)?;
+        }
+        let mut wire_members = unique_members.clone();
+        if let Some(local) = local_id
+            && !wire_members.iter().any(|m| m == &local)
+        {
+            wire_members.push(local);
+        }
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.send_group_sync(
+                unique_members,
+                conv.id.clone(),
+                conv.title.clone(),
+                wire_members,
+                conv.created_at,
+            );
+        }
+        Ok(conv)
+    }
+
+    /// Resets the unread counter on `conversation_id` to zero.
+    pub fn mark_conversation_read(&self, conversation_id: &str) -> Result<(), CoreError> {
+        let storage = self
+            .storage
+            .lock()
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        storage.mark_conversation_read(conversation_id)
+    }
+
+    /// Lists up to `limit` most recent messages in `conversation_id` in chronological order.
+    pub fn list_chat_messages(
+        &self,
+        conversation_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>, CoreError> {
+        let storage = self
+            .storage
+            .lock()
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        storage.list_chat_messages(conversation_id, limit)
+    }
+
+    /// Persists and sends a plain-text message to all members of `conversation_id`.
+    pub fn send_chat_text(
+        &self,
+        conversation_id: &str,
+        sender_name: &str,
+        text: &str,
+    ) -> Result<ChatMessage, CoreError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidArg {
+                msg: "message text cannot be empty".into(),
+            });
+        }
+        let conv =
+            self.get_conversation(conversation_id)?
+                .ok_or_else(|| CoreError::InvalidArg {
+                    msg: format!("unknown conversation: {conversation_id}"),
+                })?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let local_peer = self.local_peer_id();
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let has_engine = self
+            .sync_engine
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let msg = ChatMessage {
+            id: message_id.clone(),
+            conversation_id: conv.id.clone(),
+            sender_peer_id: local_peer.clone().unwrap_or_else(|| "local".to_string()),
+            sender_name: sender_name.to_string(),
+            is_outgoing: true,
+            kind: MessageKind::Text,
+            body: trimmed.to_string(),
+            file_name: None,
+            file_size: None,
+            file_sha256: None,
+            local_path: None,
+            transfer_state: None,
+            transfer_progress: 0.0,
+            created_at: now,
+            delivery_state: if has_engine { "sent" } else { "pending" }.to_string(),
+        };
+        {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            storage.save_chat_message(&msg, false)?;
+        }
+        let envelope = build_wire_envelope(&conv, local_peer.as_deref(), &msg, None);
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.send_chat_message(conv.member_peer_ids.clone(), envelope, None);
+        }
+        Ok(msg)
+    }
+
+    /// Persists and sends an image attachment. Images up to 4 MiB are sent inline
+    /// for instant preview; larger images automatically fall back to chunked file copy.
+    pub fn send_chat_image(
+        &self,
+        conversation_id: &str,
+        sender_name: &str,
+        image_path: &Path,
+    ) -> Result<ChatMessage, CoreError> {
+        let meta = std::fs::metadata(image_path).map_err(|e| CoreError::InvalidArg {
+            msg: format!("cannot read image {}: {e}", image_path.display()),
+        })?;
+        if meta.len() > MAX_INLINE_IMAGE_BYTES {
+            return self.send_chat_file(conversation_id, sender_name, image_path);
+        }
+        let conv =
+            self.get_conversation(conversation_id)?
+                .ok_or_else(|| CoreError::InvalidArg {
+                    msg: format!("unknown conversation: {conversation_id}"),
+                })?;
+        let bytes = std::fs::read(image_path).map_err(|e| CoreError::InvalidArg {
+            msg: format!("cannot read image {}: {e}", image_path.display()),
+        })?;
+        let sha256 = sha256_file(image_path).map_err(|e| CoreError::InvalidArg {
+            msg: format!("cannot hash image {}: {e}", image_path.display()),
+        })?;
+        let raw_name = image_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image.png");
+        let safe_name = sanitize_file_name(raw_name);
+        let now = chrono::Utc::now().timestamp_millis();
+        let local_peer = self.local_peer_id();
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let has_engine = self
+            .sync_engine
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let file_meta = ChatFileMeta {
+            file_name: safe_name.clone(),
+            file_size: bytes.len() as u64,
+            sha256: sha256.clone(),
+            total_chunks: 1,
+            chunk_size: bytes.len().min(u32::MAX as usize) as u32,
+        };
+        let msg = ChatMessage {
+            id: message_id,
+            conversation_id: conv.id.clone(),
+            sender_peer_id: local_peer.clone().unwrap_or_else(|| "local".to_string()),
+            sender_name: sender_name.to_string(),
+            is_outgoing: true,
+            kind: MessageKind::Image,
+            body: safe_name.clone(),
+            file_name: Some(safe_name),
+            file_size: Some(bytes.len() as i64),
+            file_sha256: Some(sha256),
+            local_path: Some(image_path.to_string_lossy().to_string()),
+            transfer_state: Some("completed".to_string()),
+            transfer_progress: 1.0,
+            created_at: now,
+            delivery_state: if has_engine { "sent" } else { "pending" }.to_string(),
+        };
+        {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            storage.save_chat_message(&msg, false)?;
+        }
+        let envelope = build_wire_envelope(&conv, local_peer.as_deref(), &msg, Some(file_meta));
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.send_chat_message(conv.member_peer_ids.clone(), envelope, Some(bytes));
+        }
+        Ok(msg)
+    }
+
+    /// Persists and streams a full P2P file copy in 256 KiB chunks with SHA-256
+    /// integrity verification to every member of `conversation_id`.
+    pub fn send_chat_file(
+        &self,
+        conversation_id: &str,
+        sender_name: &str,
+        file_path: &Path,
+    ) -> Result<ChatMessage, CoreError> {
+        let meta = std::fs::metadata(file_path).map_err(|e| CoreError::InvalidArg {
+            msg: format!("cannot stat file {}: {e}", file_path.display()),
+        })?;
+        if !meta.is_file() {
+            return Err(CoreError::InvalidArg {
+                msg: format!("not a regular file: {}", file_path.display()),
+            });
+        }
+        let conv =
+            self.get_conversation(conversation_id)?
+                .ok_or_else(|| CoreError::InvalidArg {
+                    msg: format!("unknown conversation: {conversation_id}"),
+                })?;
+        let file_size = meta.len();
+        let sha256 = sha256_file(file_path).map_err(|e| CoreError::InvalidArg {
+            msg: format!("cannot hash file {}: {e}", file_path.display()),
+        })?;
+        let raw_name = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment");
+        let safe_name = sanitize_file_name(raw_name);
+        let chunk_size = CHAT_FILE_CHUNK_BYTES as u64;
+        let total_chunks = if file_size == 0 {
+            0
+        } else {
+            file_size.div_ceil(chunk_size).min(u32::MAX as u64) as u32
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        let local_peer = self.local_peer_id();
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let has_engine = self
+            .sync_engine
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let file_meta = ChatFileMeta {
+            file_name: safe_name.clone(),
+            file_size,
+            sha256: sha256.clone(),
+            total_chunks,
+            chunk_size: CHAT_FILE_CHUNK_BYTES as u32,
+        };
+        let msg = ChatMessage {
+            id: message_id,
+            conversation_id: conv.id.clone(),
+            sender_peer_id: local_peer.clone().unwrap_or_else(|| "local".to_string()),
+            sender_name: sender_name.to_string(),
+            is_outgoing: true,
+            kind: MessageKind::FileCopy,
+            body: safe_name.clone(),
+            file_name: Some(safe_name),
+            file_size: Some(file_size as i64),
+            file_sha256: Some(sha256),
+            local_path: Some(file_path.to_string_lossy().to_string()),
+            transfer_state: Some(
+                if has_engine {
+                    if file_size == 0 {
+                        "completed"
+                    } else {
+                        "sending"
+                    }
+                } else {
+                    "pending"
+                }
+                .to_string(),
+            ),
+            transfer_progress: if file_size == 0 && has_engine {
+                1.0
+            } else {
+                0.0
+            },
+            created_at: now,
+            delivery_state: if has_engine { "sent" } else { "pending" }.to_string(),
+        };
+        {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            storage.save_chat_message(&msg, false)?;
+        }
+        let envelope = build_wire_envelope(&conv, local_peer.as_deref(), &msg, Some(file_meta));
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.send_chat_file(
+                conv.member_peer_ids.clone(),
+                envelope,
+                file_path.to_path_buf(),
+            );
+        }
+        Ok(msg)
+    }
+}
+
+fn build_wire_envelope(
+    conv: &Conversation,
+    local_peer_id: Option<&str>,
+    msg: &ChatMessage,
+    file_meta: Option<ChatFileMeta>,
+) -> ChatEnvelope {
+    let mut wire_members = conv.member_peer_ids.clone();
+    if let Some(local) = local_peer_id
+        && !wire_members.iter().any(|m| m == local)
+    {
+        wire_members.push(local.to_string());
+    }
+    ChatEnvelope {
+        message_id: msg.id.clone(),
+        conversation_id: conv.id.clone(),
+        conversation_kind: conv.kind.as_str().to_string(),
+        conversation_title: conv.title.clone(),
+        member_peer_ids: wire_members,
+        sender_name: msg.sender_name.clone(),
+        kind: msg.kind.as_str().to_string(),
+        body: msg.body.clone(),
+        file_meta,
+        created_at: msg.created_at,
     }
 }
 
@@ -912,5 +1415,74 @@ mod tests {
             .unwrap();
         }
         assert!(mgr.load().unwrap().len() <= 3);
+    }
+
+    #[test]
+    fn trust_tier_and_chat_conversations_persist_cleanly() {
+        let mgr = HistoryManager::new(":memory:".to_string()).unwrap();
+        mgr.save_paired_peer("peer-omarchy".into(), "Omarchy2".into(), false);
+        assert_eq!(
+            mgr.get_peer_trust_tier("peer-omarchy").unwrap(),
+            TrustTier::SelfDevice
+        );
+
+        mgr.set_peer_trust_tier("peer-omarchy", TrustTier::Friend)
+            .unwrap();
+        assert_eq!(
+            mgr.get_peer_trust_tier("peer-omarchy").unwrap(),
+            TrustTier::Friend
+        );
+
+        let peers_json = mgr.get_paired_peers();
+        assert_eq!(peers_json.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&peers_json[0]).unwrap();
+        assert_eq!(parsed["trustTier"], "friend");
+
+        let dm = mgr
+            .ensure_dm_conversation("peer-omarchy", "Omarchy2")
+            .unwrap();
+        assert_eq!(dm.kind, ConversationKind::Direct);
+        let dm_again = mgr
+            .ensure_dm_conversation("peer-omarchy", "Omarchy2")
+            .unwrap();
+        assert_eq!(dm.id, dm_again.id);
+
+        let sent = mgr
+            .send_chat_text(&dm.id, "MacBook", "你好 Omarchy2")
+            .unwrap();
+        assert_eq!(sent.kind, MessageKind::Text);
+        assert_eq!(sent.delivery_state, "pending");
+
+        let dir = std::env::temp_dir().join(format!("manis-chat-file-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("clip.bin");
+        std::fs::write(&sample, vec![0x42u8; 300_000]).unwrap();
+        let file_msg = mgr.send_chat_file(&dm.id, "MacBook", &sample).unwrap();
+        assert_eq!(file_msg.kind, MessageKind::FileCopy);
+        assert_eq!(file_msg.file_name.as_deref(), Some("clip.bin"));
+        assert_eq!(file_msg.file_size, Some(300_000));
+        assert!(file_msg.file_sha256.as_deref().unwrap_or("").len() == 64);
+
+        let msgs = mgr.list_chat_messages(&dm.id, 50).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].body, "你好 Omarchy2");
+        assert_eq!(msgs[1].file_name.as_deref(), Some("clip.bin"));
+
+        let grp = mgr
+            .create_group_conversation(
+                "联调群",
+                vec![
+                    "peer-omarchy".into(),
+                    "peer-mini".into(),
+                    "peer-omarchy".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(grp.kind, ConversationKind::Group);
+        assert_eq!(grp.member_peer_ids, vec!["peer-omarchy", "peer-mini"]);
+
+        let convs = mgr.list_conversations().unwrap();
+        assert_eq!(convs.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

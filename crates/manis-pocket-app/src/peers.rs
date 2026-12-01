@@ -4,12 +4,15 @@
 //! have to agree on a struct; this module turns each one into something a person
 //! can read — a name, a short identifier and whether it is connected.
 
+use manis_pocket_core::chat::TrustTier;
+
 /// One paired device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PairedPeer {
     pub(crate) peer_id: String,
     pub(crate) display_name: String,
     pub(crate) is_online: bool,
+    pub(crate) trust_tier: TrustTier,
 }
 
 impl PairedPeer {
@@ -21,6 +24,11 @@ impl PairedPeer {
         if peer_id.is_empty() {
             return None;
         }
+        let trust_tier = value
+            .get("trustTier")
+            .and_then(|v| v.as_str())
+            .map(TrustTier::parse)
+            .unwrap_or(TrustTier::SelfDevice);
         Some(Self {
             peer_id,
             display_name: value
@@ -32,6 +40,7 @@ impl PairedPeer {
                 .get("isOnline")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
+            trust_tier,
         })
     }
 
@@ -43,6 +52,14 @@ impl PairedPeer {
             short_peer_id(&self.peer_id)
         } else {
             name.to_string()
+        }
+    }
+
+    /// Short Chinese label describing this peer's trust tier.
+    pub(crate) fn trust_label(&self) -> &'static str {
+        match self.trust_tier {
+            TrustTier::SelfDevice => "自用设备",
+            TrustTier::Friend => "好友",
         }
     }
 
@@ -100,5 +117,20 @@ mod tests {
     fn short_ids_keep_short_ones_whole() {
         assert_eq!(short_peer_id("abc"), "abc");
         assert_eq!(short_peer_id("12D3KooWAbCdEfGhIjKlMnOp"), "12D3Ko…MnOp");
+    }
+
+    #[test]
+    fn trust_tier_defaults_to_self_device_and_parses_friend() {
+        let legacy = PairedPeer::from_json(&json("12D3KooWAbCdEfGhIjKlMnOp", "Mac", true))
+            .expect("parse legacy");
+        assert_eq!(legacy.trust_tier, TrustTier::SelfDevice);
+        assert_eq!(legacy.trust_label(), "自用设备");
+
+        let friend = PairedPeer::from_json(
+            r#"{"peerId":"12D3KooWFriend","displayName":"同事","isAdmin":false,"isOnline":true,"trustTier":"friend"}"#,
+        )
+        .expect("parse friend");
+        assert_eq!(friend.trust_tier, TrustTier::Friend);
+        assert_eq!(friend.trust_label(), "好友");
     }
 }

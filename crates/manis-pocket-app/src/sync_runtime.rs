@@ -8,6 +8,7 @@
 //! pushes into a channel that the UI polls on its own tick.
 
 use futures::channel::mpsc::UnboundedSender;
+use manis_pocket_core::chat::ChatSyncEvent;
 use manis_pocket_core::history::HistoryManager;
 use manis_pocket_core::model::ClipboardItem;
 use manis_pocket_core::platform::ClipboardObserver;
@@ -24,6 +25,10 @@ pub enum SyncNotice {
     /// Items changed; the list should reload.
     HistoryChanged,
     PeersChanged,
+    /// Multi-device chat conversations, messages, or file transfer progress updated.
+    ChatUpdated {
+        conversation_id: Option<String>,
+    },
     PairingRequest {
         peer_id: String,
         display_name: String,
@@ -330,6 +335,18 @@ pub fn start(
     settings: &Settings,
     tx: UnboundedSender<SyncNotice>,
 ) -> bool {
+    let chat_tx = tx.clone();
+    history.set_chat_listener(Arc::new(move |event| {
+        let conversation_id = match event {
+            ChatSyncEvent::MessageReceived {
+                conversation_id, ..
+            }
+            | ChatSyncEvent::GroupSynced { conversation_id } => Some(conversation_id),
+            ChatSyncEvent::DeliveryUpdated { .. } | ChatSyncEvent::TransferUpdated { .. } => None,
+        };
+        let _ = chat_tx.unbounded_send(SyncNotice::ChatUpdated { conversation_id });
+    }));
+
     let observer = Arc::new(AppObserver {
         history: history.clone(),
         max_size: settings.history_size as i32,

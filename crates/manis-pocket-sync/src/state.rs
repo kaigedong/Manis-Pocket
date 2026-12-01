@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -6,7 +7,7 @@ use tokio::sync::mpsc;
 
 use crate::error::ErrorCode;
 use crate::register::ClipboardValue;
-use crate::types::SyncEvent;
+use crate::types::{ChatEnvelope, SyncEvent};
 
 type EventCallback = Arc<Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>>;
 
@@ -97,6 +98,32 @@ pub enum SyncCommand {
     },
     Unpair {
         peer_id: String,
+    },
+    /// Controls whether automatic clipboard sync is allowed for a paired peer
+    /// (`true` = self device, `false` = friend isolated from clipboard).
+    SetClipboardSyncAllowed {
+        peer_id: String,
+        allowed: bool,
+    },
+    /// Sends a text or inline-image chat message to one or more paired peers.
+    SendChatMessage {
+        target_peers: Vec<String>,
+        envelope: ChatEnvelope,
+        inline_bytes: Option<Vec<u8>>,
+    },
+    /// Announces a newly created group conversation to its members.
+    SendGroupSync {
+        target_peers: Vec<String>,
+        conversation_id: String,
+        title: String,
+        member_peer_ids: Vec<String>,
+        created_at: i64,
+    },
+    /// Sends a file-copy header followed by sequential 256 KiB chunks.
+    SendChatFile {
+        target_peers: Vec<String>,
+        envelope: ChatEnvelope,
+        source_path: PathBuf,
     },
     /// Send a file chunk to a peer.
     SendFileChunk {

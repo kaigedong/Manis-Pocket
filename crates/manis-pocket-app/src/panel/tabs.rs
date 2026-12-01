@@ -178,6 +178,7 @@ pub(crate) fn header_icon_button(
 pub(crate) fn render_tab_bar(
     active_tab: PanelTab,
     clipboard_count: usize,
+    chat_unread: i64,
     devices_badge: usize,
     pending_count: usize,
     cx: &mut gpui::Context<HistoryPanel>,
@@ -187,10 +188,12 @@ pub(crate) fn render_tab_bar(
         let selected = tab == active_tab;
         let count_text: Option<String> = match tab {
             PanelTab::Clipboard if clipboard_count > 0 => Some(clipboard_count.to_string()),
+            PanelTab::Chat if chat_unread > 0 => Some(chat_unread.to_string()),
             PanelTab::Devices if devices_badge > 0 => Some(devices_badge.to_string()),
             _ => None,
         };
-        let has_alert = tab == PanelTab::Devices && pending_count > 0;
+        let has_alert = (tab == PanelTab::Devices && pending_count > 0)
+            || (tab == PanelTab::Chat && chat_unread > 0 && !selected);
 
         let mut pill = h_flex()
             .id(tab.id())
@@ -365,22 +368,115 @@ pub(crate) fn render_devices_tab(
         move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
     ));
 
-    // 3. Paired devices.
+    // 3. Paired devices (with trust-tier toggle + quick DM jump).
     if !snapshot.paired.is_empty() {
-        content = content.child(section_label("已配对设备"));
+        content = content.child(section_label("已配对设备 · 点击身份标签可切换剪贴板隔离"));
         for peer in &snapshot.paired {
             let label = peer.label();
             let detail = peer.detail();
             let bars = if peer.is_online { 3 } else { 0 };
-            content = content.child(inset_row(
-                SharedString::from(format!("paired-peer-{}", peer.peer_id)),
-                IconName::Monitor,
-                &label,
-                &detail,
-                Some(bars),
-                true,
-                move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
-            ));
+            let is_friend = peer.trust_tier == manis_pocket_core::chat::TrustTier::Friend;
+            let trust_peer_id = peer.peer_id.clone();
+            let dm_peer_id = peer.peer_id.clone();
+            let dm_peer_name = label.clone();
+
+            content = content.child(
+                h_flex()
+                    .w_full()
+                    .px_3p5()
+                    .py_2p5()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(gpui::black().opacity(0.06))
+                    .hover(|style| style.bg(gpui::black().opacity(0.025)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.0))
+                            .rounded(px(6.0))
+                            .bg(gpui::black().opacity(0.05))
+                            .text_color(gpui::rgb(INK_PRIMARY))
+                            .child(Icon::new(IconName::Monitor).xsmall()),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(gpui::rgb(INK_PRIMARY))
+                                    .child(SharedString::from(label)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(gpui::rgb(INK_SUBTLE))
+                                    .child(SharedString::from(detail)),
+                            ),
+                    )
+                    .child(signal_bars(bars))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("peer-trust-{}", peer.peer_id)))
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .bg(if is_friend {
+                                gpui::rgb(0xFF9F0A).opacity(0.14)
+                            } else {
+                                gpui::rgb(ONLINE_GREEN).opacity(0.12)
+                            })
+                            .text_color(if is_friend {
+                                gpui::rgb(0xB25000)
+                            } else {
+                                gpui::rgb(0x1B7F37)
+                            })
+                            .tooltip(move |window, cx| {
+                                let tip = if is_friend {
+                                    "好友模式：仅对话与文件，剪贴板已隔离（点击切换为自用设备）"
+                                } else {
+                                    "自用设备：自动同步剪贴板 + 对话与文件（点击切换为好友隔离）"
+                                };
+                                gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                            })
+                            .child(peer.trust_label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_peer_trust_tier(trust_peer_id.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("peer-chat-{}", peer.peer_id)))
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .bg(gpui::rgb(ACCENT_BLUE).opacity(0.10))
+                            .text_color(gpui::rgb(ACCENT_BLUE))
+                            .hover(|s| s.bg(gpui::rgb(ACCENT_BLUE).opacity(0.18)))
+                            .child("对话")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_dm_with_peer(
+                                    dm_peer_id.clone(),
+                                    dm_peer_name.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
         }
     }
 
@@ -479,82 +575,6 @@ pub(crate) fn render_devices_tab(
             move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
         ));
     }
-
-    content.into_any_element()
-}
-
-/// Renders the `对话` tab (Phase 2 preview + quick jump to paired devices).
-pub(crate) fn render_chat_tab(
-    snapshot: &DeviceSnapshot,
-    mode: PanelMode,
-    cx: &mut gpui::Context<HistoryPanel>,
-) -> AnyElement {
-    let mut content = v_flex().size_full().overflow_hidden();
-
-    content = content
-        .child(roadmap_row(
-            "chat-cap-msg",
-            IconName::MessageSquare,
-            "多终端私聊与群聊",
-            "文字、图片与好友/自用设备分组隔离",
-            "Phase 2",
-        ))
-        .child(roadmap_row(
-            "chat-cap-copy",
-            IconName::FolderOpen,
-            "文件直传副本",
-            "局域网流式传输，突破 20 MiB 限制",
-            "Phase 2",
-        ))
-        .child(roadmap_row(
-            "chat-cap-share",
-            IconName::FolderSync,
-            "免下载网络共享",
-            "发进对话直接播放或挂载读写",
-            "Phase 3",
-        ));
-
-    let online = snapshot.online_count();
-    let subtitle = if online > 0 {
-        format!("当前有 {online} 台已配对设备在线，Phase 2 接入后可直接在此发起群聊与传文件。")
-    } else if mode == PanelMode::Popup {
-        "点右上角 ↗ 可展开独立常驻协同窗；也可先到「设备」页配对常用终端。".to_string()
-    } else {
-        "当前处于独立常驻协同窗，后续多终端群聊与拖拽传文件将直接在这里完成。".to_string()
-    };
-
-    content = content.child(
-        v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .px_6()
-            .py_5()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(gpui::rgb(INK_MUTED))
-                    .child(SharedString::from(subtitle)),
-            )
-            .child(
-                div()
-                    .id("chat-goto-devices")
-                    .px_3()
-                    .py_1()
-                    .rounded(px(7.0))
-                    .bg(gpui::black().opacity(0.05))
-                    .hover(|style| style.bg(gpui::black().opacity(0.09)))
-                    .text_size(px(12.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(gpui::rgb(INK_PRIMARY))
-                    .cursor_pointer()
-                    .child("查看已连接设备")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_active_tab(PanelTab::Devices, window, cx);
-                    })),
-            ),
-    );
 
     content.into_any_element()
 }
@@ -893,11 +913,13 @@ mod tests {
                 peer_id: "peer-1".into(),
                 display_name: "Mac mini".into(),
                 is_online: true,
+                trust_tier: manis_pocket_core::chat::TrustTier::SelfDevice,
             },
             PairedPeer {
                 peer_id: "peer-2".into(),
                 display_name: "Omarchy2".into(),
                 is_online: false,
+                trust_tier: manis_pocket_core::chat::TrustTier::Friend,
             },
         ];
         let discovered = vec![

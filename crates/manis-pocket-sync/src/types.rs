@@ -171,10 +171,116 @@ pub enum SyncEvent {
         file_path: String,
         success: bool,
     },
+    #[serde(rename = "chat_message_received")]
+    ChatMessageReceived {
+        peer_id: String,
+        envelope: Box<ChatEnvelope>,
+        /// Base64-encoded inline image payload when present.
+        inline_b64: Option<String>,
+    },
+    #[serde(rename = "chat_group_synced")]
+    ChatGroupSynced {
+        peer_id: String,
+        conversation_id: String,
+        title: String,
+        member_peer_ids: Vec<String>,
+        created_at: i64,
+    },
+    #[serde(rename = "chat_delivery_updated")]
+    ChatDeliveryUpdated {
+        message_id: String,
+        peer_id: String,
+        delivered: bool,
+    },
+    #[serde(rename = "chat_file_chunk_received")]
+    ChatFileChunkReceived {
+        peer_id: String,
+        message_id: String,
+        conversation_id: String,
+        chunk_index: u32,
+        total_chunks: u32,
+        data_b64: String,
+    },
+    #[serde(rename = "chat_transfer_progress")]
+    ChatTransferProgress {
+        message_id: String,
+        peer_id: String,
+        transferred_bytes: u64,
+        total_bytes: u64,
+    },
+    #[serde(rename = "chat_transfer_complete")]
+    ChatTransferComplete {
+        message_id: String,
+        peer_id: String,
+        success: bool,
+        error: Option<String>,
+    },
 }
 
 /// Direct, paired-only clipboard state protocol.
 pub const CLIPBOARD_PROTOCOL: &str = "/manis-pocket-sync/clipboard/3";
+
+/// Direct, paired-only multi-device chat and chunked file copy protocol.
+pub const CHAT_PROTOCOL: &str = "/manis-pocket-sync/chat/1";
+
+/// Chunk size used when streaming file copies peer-to-peer (256 KiB).
+pub const CHAT_FILE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Metadata attached to a `file_copy` chat envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFileMeta {
+    pub file_name: String,
+    pub file_size: u64,
+    pub sha256: String,
+    pub total_chunks: u32,
+    pub chunk_size: u32,
+}
+
+/// Wire envelope for a multi-device chat message (text, inline image, or file header).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatEnvelope {
+    pub message_id: String,
+    pub conversation_id: String,
+    pub conversation_kind: String,
+    pub conversation_title: String,
+    pub member_peer_ids: Vec<String>,
+    pub sender_name: String,
+    pub kind: String,
+    pub body: String,
+    #[serde(default)]
+    pub file_meta: Option<ChatFileMeta>,
+    pub created_at: i64,
+}
+
+/// Request-response frames exchanged over [`CHAT_PROTOCOL`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ChatWireRequest {
+    Message {
+        envelope: Box<ChatEnvelope>,
+        /// Optional inline bytes (used for images <= 4 MiB).
+        #[serde(default)]
+        inline_bytes: Option<Vec<u8>>,
+    },
+    FileChunk {
+        message_id: String,
+        conversation_id: String,
+        chunk_index: u32,
+        total_chunks: u32,
+        data: Vec<u8>,
+    },
+    GroupSync {
+        conversation_id: String,
+        title: String,
+        member_peer_ids: Vec<String>,
+        created_at: i64,
+    },
+}
+
+/// Acknowledgement returned over [`CHAT_PROTOCOL`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ChatWireResponse {
+    Ack { ok: bool, error: Option<String> },
+}
 
 /// Protocol name for pairing request-response.
 pub const PAIRING_PROTOCOL: &str = "/manis-pocket-sync/pairing/2";

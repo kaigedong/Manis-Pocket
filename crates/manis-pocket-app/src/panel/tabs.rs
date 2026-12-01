@@ -4,16 +4,19 @@
 //! compact top brand/action bar, segmented white-pill tabs, and white rounded
 //! content cards with subtle dividers and signal indicators.
 
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable};
+use manis_pocket_core::chat::{FileShare, format_byte_size};
 
 use crate::gpui::{
-    self, AnyElement, InteractiveElement, IntoElement, ParentElement, SharedString,
+    self, AnyElement, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
 use crate::panel::HistoryPanel;
+use crate::panel::chat::{mount_webdav_url, open_remote_url, reveal_local_file};
 use crate::peers::PairedPeer;
 use crate::settings::Settings;
 use crate::sync_runtime::{DiscoveredPeer, PendingPairing, SyncStatus};
@@ -179,6 +182,7 @@ pub(crate) fn render_tab_bar(
     active_tab: PanelTab,
     clipboard_count: usize,
     chat_unread: i64,
+    active_shares_count: usize,
     devices_badge: usize,
     pending_count: usize,
     cx: &mut gpui::Context<HistoryPanel>,
@@ -189,6 +193,7 @@ pub(crate) fn render_tab_bar(
         let count_text: Option<String> = match tab {
             PanelTab::Clipboard if clipboard_count > 0 => Some(clipboard_count.to_string()),
             PanelTab::Chat if chat_unread > 0 => Some(chat_unread.to_string()),
+            PanelTab::Shares if active_shares_count > 0 => Some(active_shares_count.to_string()),
             PanelTab::Devices if devices_badge > 0 => Some(devices_badge.to_string()),
             _ => None,
         };
@@ -579,13 +584,27 @@ pub(crate) fn render_devices_tab(
     content.into_any_element()
 }
 
-/// Renders the `共享` tab (file sharing, KVM, and remote display roadmap +
-/// current sync/network readiness).
-pub(crate) fn render_shares_tab(snapshot: &DeviceSnapshot, settings: &Settings) -> AnyElement {
-    let mut content = v_flex().size_full().overflow_hidden();
+/// Renders the live `共享` tab (hosted & received HTTP Range / WebDAV network
+/// shares with instant RO/RW toggle and revocation, plus Phase 4 KVM/Screen roadmap).
+pub(crate) fn render_shares_tab(
+    snapshot: &DeviceSnapshot,
+    settings: &Settings,
+    file_shares: &[FileShare],
+    share_port: Option<u16>,
+    scroll_handle: &ScrollHandle,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
+    let mut content = v_flex()
+        .id("shares-tab-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle);
 
     let status_text = if settings.sync_enabled && snapshot.status.listening.is_some() {
-        format!("已就绪 · 在线 {} 台", snapshot.online_count())
+        match share_port {
+            Some(port) => format!("HTTP/WebDAV :{port} · 在线 {} 台", snapshot.online_count()),
+            None => format!("已就绪 · 在线 {} 台", snapshot.online_count()),
+        }
     } else if settings.sync_enabled {
         "同步启动中".to_string()
     } else {
@@ -597,24 +616,78 @@ pub(crate) fn render_shares_tab(snapshot: &DeviceSnapshot, settings: &Settings) 
         0
     };
 
+    content = content.child(inset_row(
+        "share-network-status",
+        IconName::Wifi,
+        "局域网协同与 WebDAV 通道",
+        &status_text,
+        Some(bars),
+        true,
+        move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
+    ));
+
+    let local_shares: Vec<&FileShare> = file_shares.iter().filter(|s| s.is_local).collect();
+    let remote_shares: Vec<&FileShare> = file_shares.iter().filter(|s| !s.is_local).collect();
+
+    if local_shares.is_empty() && remote_shares.is_empty() {
+        content = content.child(
+            v_flex()
+                .w_full()
+                .px_4()
+                .py_4()
+                .gap_1p5()
+                .items_center()
+                .border_b_1()
+                .border_color(gpui::black().opacity(0.06))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(gpui::rgb(INK_PRIMARY))
+                        .child("暂无网络共享"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(gpui::rgb(INK_MUTED))
+                        .child("在「对话」页点击网络共享图标，即可零拷贝分享文件或挂载目录（默认只读，随时撤销）。"),
+                )
+                .child(
+                    div()
+                        .id("shares-goto-chat-btn")
+                        .mt_1()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(7.0))
+                        .bg(gpui::rgb(ACCENT_BLUE))
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(gpui::white())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(gpui::rgb(ACCENT_BLUE).opacity(0.88)))
+                        .child("前往对话发起共享")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_active_tab(PanelTab::Chat, window, cx);
+                        })),
+                ),
+        );
+    } else {
+        if !local_shares.is_empty() {
+            content = content.child(section_label("我共享出去的"));
+            for share in local_shares {
+                content = content.child(render_share_center_row(share, cx));
+            }
+        }
+        if !remote_shares.is_empty() {
+            content = content.child(section_label("收到的网络共享"));
+            for share in remote_shares {
+                content = content.child(render_share_center_row(share, cx));
+            }
+        }
+    }
+
     content = content
-        .child(inset_row(
-            "share-network-status",
-            IconName::Wifi,
-            "局域网协同通道",
-            &status_text,
-            Some(bars),
-            true,
-            move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
-        ))
-        .child(section_label("共享能力规划"))
-        .child(roadmap_row(
-            "share-cap-files",
-            IconName::FolderSync,
-            "文件网络共享（免下载）",
-            "HTTP Range 直播 · WebDAV 只读/读写挂载",
-            "Phase 3",
-        ))
+        .child(section_label("协同扩展"))
         .child(roadmap_row(
             "share-cap-kvm",
             IconName::Keyboard,
@@ -631,6 +704,227 @@ pub(crate) fn render_shares_tab(snapshot: &DeviceSnapshot, settings: &Settings) 
         ));
 
     content.into_any_element()
+}
+
+fn render_share_center_row(share: &FileShare, cx: &mut gpui::Context<HistoryPanel>) -> AnyElement {
+    const WARN_AMBER: u32 = 0xD97706;
+    let active = share.is_active();
+    let rw = share.access_mode.is_read_write();
+    let size_part = if share.is_dir {
+        "WebDAV 目录".to_string()
+    } else {
+        format!("{} · HTTP Range", format_byte_size(share.size_bytes))
+    };
+    let subtitle = if share.is_local {
+        size_part
+    } else {
+        format!("来自 {} · {size_part}", share.owner_name)
+    };
+    let (badge_label, badge_bg, badge_fg): (&str, gpui::Hsla, gpui::Hsla) = if !active {
+        (
+            "已停止",
+            gpui::black().opacity(0.05),
+            gpui::Hsla::from(gpui::rgb(INK_SUBTLE)),
+        )
+    } else if rw {
+        (
+            "可读写",
+            gpui::Hsla::from(gpui::rgb(WARN_AMBER)).opacity(0.14),
+            gpui::Hsla::from(gpui::rgb(WARN_AMBER)),
+        )
+    } else {
+        (
+            "只读",
+            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.12),
+            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)),
+        )
+    };
+
+    let mut row = v_flex()
+        .w_full()
+        .px_3p5()
+        .py_2p5()
+        .gap_1p5()
+        .border_b_1()
+        .border_color(gpui::black().opacity(0.06))
+        .child(
+            h_flex()
+                .w_full()
+                .gap_2p5()
+                .items_center()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.0))
+                        .rounded(px(7.0))
+                        .bg(if active {
+                            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.10)
+                        } else {
+                            gpui::black().opacity(0.04)
+                        })
+                        .text_color(if active {
+                            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                        } else {
+                            gpui::Hsla::from(gpui::rgb(INK_SUBTLE))
+                        })
+                        .child(Icon::new(IconName::FolderSync).xsmall()),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if active {
+                                    gpui::rgb(INK_PRIMARY)
+                                } else {
+                                    gpui::rgb(INK_MUTED)
+                                })
+                                .child(SharedString::from(share.display_name.clone())),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(gpui::rgb(INK_SUBTLE))
+                                .child(SharedString::from(subtitle)),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(5.0))
+                        .bg(badge_bg)
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(badge_fg)
+                        .child(badge_label),
+                ),
+        );
+
+    if active {
+        let mut actions = h_flex().w_full().pl(px(36.0)).gap_1p5().flex_wrap();
+        if share.is_local {
+            let toggle_id = share.id.clone();
+            let revoke_id = share.id.clone();
+            let toggle_label = if rw { "切为只读" } else { "允许读写" };
+            actions = actions.child(share_row_btn(
+                format!("shr-row-mode-{}", share.id),
+                toggle_label,
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_file_share_access_mode(toggle_id.clone(), cx);
+                }),
+            ));
+            if let Some(url) = share.primary_url() {
+                let copy_url = url.to_string();
+                actions = actions.child(share_row_btn(
+                    format!("shr-row-copy-{}", share.id),
+                    "复制链接",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.copy_share_url(copy_url.clone(), cx);
+                    }),
+                ));
+            }
+            if let Some(root) = share.root_path.as_deref() {
+                let reveal_path = PathBuf::from(root);
+                actions = actions.child(share_row_btn(
+                    format!("shr-row-reveal-{}", share.id),
+                    "定位",
+                    false,
+                    cx.listener(move |_, _, _, _| {
+                        reveal_local_file(&reveal_path);
+                    }),
+                ));
+            }
+            actions = actions.child(share_row_btn(
+                format!("shr-row-revoke-{}", share.id),
+                "停止共享",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.revoke_file_share(revoke_id.clone(), cx);
+                }),
+            ));
+        } else if let Some(url) = share.primary_url() {
+            let open_url = url.to_string();
+            let copy_url = url.to_string();
+            if share.is_dir {
+                let mount_url = url.to_string();
+                actions = actions
+                    .child(share_row_btn(
+                        format!("shr-row-mount-{}", share.id),
+                        "原生挂载",
+                        true,
+                        cx.listener(move |_, _, _, _| {
+                            mount_webdav_url(&mount_url);
+                        }),
+                    ))
+                    .child(share_row_btn(
+                        format!("shr-row-browse-{}", share.id),
+                        "浏览器",
+                        false,
+                        cx.listener(move |_, _, _, _| {
+                            open_remote_url(&open_url);
+                        }),
+                    ));
+            } else {
+                actions = actions.child(share_row_btn(
+                    format!("shr-row-open-{}", share.id),
+                    "直接打开",
+                    true,
+                    cx.listener(move |_, _, _, _| {
+                        open_remote_url(&open_url);
+                    }),
+                ));
+            }
+            actions = actions.child(share_row_btn(
+                format!("shr-row-copy-{}", share.id),
+                "复制链接",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.copy_share_url(copy_url.clone(), cx);
+                }),
+            ));
+        }
+        row = row.child(actions);
+    }
+
+    row.into_any_element()
+}
+
+fn share_row_btn(
+    id: String,
+    label: &'static str,
+    primary: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let mut btn = div()
+        .id(SharedString::from(id))
+        .px_2()
+        .py_0p5()
+        .rounded(px(5.0))
+        .text_size(px(11.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .cursor_pointer()
+        .child(label)
+        .on_click(on_click);
+    btn = if primary {
+        btn.bg(gpui::rgb(ACCENT_BLUE))
+            .text_color(gpui::white())
+            .hover(|s| s.bg(gpui::rgb(ACCENT_BLUE).opacity(0.88)))
+    } else {
+        btn.bg(gpui::black().opacity(0.045))
+            .text_color(gpui::rgb(INK_PRIMARY))
+            .hover(|s| s.bg(gpui::black().opacity(0.08)))
+    };
+    btn.into_any_element()
 }
 
 /// Renders the single-row minimal footer matching the `magpie` bottom bar.

@@ -215,6 +215,19 @@ pub enum SyncEvent {
         success: bool,
         error: Option<String>,
     },
+    #[serde(rename = "chat_share_revoked")]
+    ChatShareRevoked {
+        peer_id: String,
+        share_id: String,
+        conversation_id: String,
+    },
+    #[serde(rename = "chat_share_access_changed")]
+    ChatShareAccessChanged {
+        peer_id: String,
+        share_id: String,
+        conversation_id: String,
+        access_mode: String,
+    },
 }
 
 /// Direct, paired-only clipboard state protocol.
@@ -236,7 +249,21 @@ pub struct ChatFileMeta {
     pub chunk_size: u32,
 }
 
-/// Wire envelope for a multi-device chat message (text, inline image, or file header).
+/// Metadata attached to a zero-download `file_share` chat envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatShareMeta {
+    pub share_id: String,
+    pub display_name: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub access_mode: String,
+    pub protocol: String,
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+/// Wire envelope for a multi-device chat message (text, inline image, file header, or network share).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatEnvelope {
     pub message_id: String,
@@ -249,6 +276,8 @@ pub struct ChatEnvelope {
     pub body: String,
     #[serde(default)]
     pub file_meta: Option<ChatFileMeta>,
+    #[serde(default)]
+    pub share_meta: Option<ChatShareMeta>,
     pub created_at: i64,
 }
 
@@ -273,6 +302,15 @@ pub enum ChatWireRequest {
         title: String,
         member_peer_ids: Vec<String>,
         created_at: i64,
+    },
+    ShareRevoked {
+        share_id: String,
+        conversation_id: String,
+    },
+    ShareAccessChanged {
+        share_id: String,
+        conversation_id: String,
+        access_mode: String,
     },
 }
 

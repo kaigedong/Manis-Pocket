@@ -342,7 +342,9 @@ pub fn start(
                 conversation_id, ..
             }
             | ChatSyncEvent::GroupSynced { conversation_id } => Some(conversation_id),
-            ChatSyncEvent::DeliveryUpdated { .. } | ChatSyncEvent::TransferUpdated { .. } => None,
+            ChatSyncEvent::DeliveryUpdated { .. }
+            | ChatSyncEvent::TransferUpdated { .. }
+            | ChatSyncEvent::ShareUpdated { .. } => None,
         };
         let _ = chat_tx.unbounded_send(SyncNotice::ChatUpdated { conversation_id });
     }));

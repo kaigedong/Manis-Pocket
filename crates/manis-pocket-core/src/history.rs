@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use manis_pocket_sync::{CHAT_FILE_CHUNK_BYTES, ChatEnvelope, ChatFileMeta};
+use manis_pocket_sync::{
+    CHAT_FILE_CHUNK_BYTES, ChatEnvelope, ChatFileMeta, ChatShareMeta, ShareGrant, build_share_url,
+};
 
 use crate::chat::{
-    ChatMessage, Conversation, ConversationKind, MessageKind, TrustTier, dm_conversation_id,
-    sanitize_file_name,
+    ChatMessage, Conversation, ConversationKind, FileShare, MessageKind, ShareAccessMode,
+    TrustTier, dm_conversation_id, sanitize_file_name,
 };
 use crate::model::{ClipboardContent, ClipboardItem, CoreError, SearchMode, SearchResult, SortBy};
 use crate::platform::ClipboardObserver;
@@ -900,6 +902,7 @@ impl HistoryManager {
             local_path: None,
             transfer_state: None,
             transfer_progress: 0.0,
+            share_id: None,
             created_at: now,
             delivery_state: if has_engine { "sent" } else { "pending" }.to_string(),
         };
@@ -910,7 +913,7 @@ impl HistoryManager {
                 .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
             storage.save_chat_message(&msg, false)?;
         }
-        let envelope = build_wire_envelope(&conv, local_peer.as_deref(), &msg, None);
+        let envelope = build_wire_envelope(&conv, local_peer.as_deref(), &msg, None, None);
         if let Ok(guard) = self.sync_engine.lock()
             && let Some(engine) = guard.as_ref()
         {
@@ -978,6 +981,7 @@ impl HistoryManager {
             local_path: Some(image_path.to_string_lossy().to_string()),
             transfer_state: Some("completed".to_string()),
             transfer_progress: 1.0,
+            share_id: None,
             created_at: now,
             delivery_state: if has_engine { "sent" } else { "pending" }.to_string(),
         };
@@ -988,7 +992,8 @@ impl HistoryManager {
                 .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
             storage.save_chat_message(&msg, false)?;
         }
-        let envelope = build_wire_envelope(&conv, local_peer.as_deref(), &msg, Some(file_meta));
+        let envelope =
+            build_wire_envelope(&conv, local_peer.as_deref(), &msg, Some(file_meta), None);
         if let Ok(guard) = self.sync_engine.lock()
             && let Some(engine) = guard.as_ref()
         {
@@ -1077,6 +1082,7 @@ impl HistoryManager {
             } else {
                 0.0
             },
+            share_id: None,
             created_at: now,
             delivery_state: if has_engine { "sent" } else { "pending" }.to_string(),
         };
@@ -1087,7 +1093,8 @@ impl HistoryManager {
                 .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
             storage.save_chat_message(&msg, false)?;
         }
-        let envelope = build_wire_envelope(&conv, local_peer.as_deref(), &msg, Some(file_meta));
+        let envelope =
+            build_wire_envelope(&conv, local_peer.as_deref(), &msg, Some(file_meta), None);
         if let Ok(guard) = self.sync_engine.lock()
             && let Some(engine) = guard.as_ref()
         {
@@ -1099,6 +1106,251 @@ impl HistoryManager {
         }
         Ok(msg)
     }
+
+    // ── Zero-download network file shares (Phase 3) ───────────────
+
+    /// Returns the bound TCP port of the embedded HTTP Range + WebDAV share server,
+    /// or `None` if sync has not been started.
+    pub fn sync_share_port(&self) -> Option<u16> {
+        let guard = self.sync_engine.lock().ok()?;
+        let port = guard.as_ref()?.share_port();
+        (port > 0).then_some(port)
+    }
+
+    /// Lists all local and remote network shares (active first, newest first).
+    pub fn list_file_shares(&self) -> Result<Vec<FileShare>, CoreError> {
+        let storage = self
+            .storage
+            .lock()
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        storage.list_file_shares()
+    }
+
+    /// Looks up a single network share by its ID.
+    pub fn get_file_share(&self, share_id: &str) -> Result<Option<FileShare>, CoreError> {
+        let storage = self
+            .storage
+            .lock()
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        storage.get_file_share(share_id)
+    }
+
+    /// Shares a local file or directory over the embedded HTTP Range + WebDAV server
+    /// without copying its bytes over libp2p, and posts a share card to `conversation_id`.
+    pub fn share_path_in_conversation(
+        &self,
+        conversation_id: &str,
+        sender_name: &str,
+        path: &Path,
+        access_mode: ShareAccessMode,
+        ttl_secs: Option<u64>,
+    ) -> Result<(FileShare, ChatMessage), CoreError> {
+        let canonical = std::fs::canonicalize(path).map_err(|e| CoreError::InvalidArg {
+            msg: format!("cannot access shared path {}: {e}", path.display()),
+        })?;
+        let meta = std::fs::metadata(&canonical).map_err(|e| CoreError::InvalidArg {
+            msg: format!("cannot stat shared path {}: {e}", canonical.display()),
+        })?;
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            return Err(CoreError::InvalidArg {
+                msg: format!(
+                    "only regular files or directories can be shared: {}",
+                    canonical.display()
+                ),
+            });
+        }
+        let size_bytes = if is_dir { 0 } else { meta.len() };
+        let conv =
+            self.get_conversation(conversation_id)?
+                .ok_or_else(|| CoreError::InvalidArg {
+                    msg: format!("unknown conversation: {conversation_id}"),
+                })?;
+
+        let (share_port, advertised_hosts, local_peer_id) = {
+            let guard = self
+                .sync_engine
+                .lock()
+                .map_err(|e| CoreError::Sync { msg: e.to_string() })?;
+            let Some(engine) = guard.as_ref() else {
+                return Err(CoreError::Sync {
+                    msg: "请先开启设备同步后再发起网络共享".to_string(),
+                });
+            };
+            let port = engine.share_port();
+            if port == 0 {
+                return Err(CoreError::Sync {
+                    msg: "内嵌网络共享服务未就绪".to_string(),
+                });
+            }
+            (
+                port,
+                engine.advertised_hosts(),
+                engine.local_peer_id().to_string(),
+            )
+        };
+
+        let raw_name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(if is_dir {
+                "shared-folder"
+            } else {
+                "shared-file"
+            });
+        let display_name = sanitize_file_name(raw_name);
+        let share_id = format!("shr:{}", uuid::Uuid::new_v4());
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let now = chrono::Utc::now().timestamp_millis();
+        let expires_at = ttl_secs.map(|s| now.saturating_add(s.saturating_mul(1000) as i64));
+
+        let urls: Vec<String> = advertised_hosts
+            .iter()
+            .map(|host| build_share_url(host, share_port, &share_id, &token, &display_name, is_dir))
+            .collect();
+
+        let grant = ShareGrant {
+            share_id: share_id.clone(),
+            token: token.clone(),
+            canonical_root: canonical.clone(),
+            display_name: display_name.clone(),
+            is_dir,
+            read_write: access_mode.is_read_write(),
+            expires_at,
+            revoked: false,
+        };
+
+        let share = FileShare {
+            id: share_id.clone(),
+            conversation_id: conv.id.clone(),
+            owner_peer_id: local_peer_id.clone(),
+            owner_name: sender_name.to_string(),
+            is_local: true,
+            root_path: Some(canonical.to_string_lossy().to_string()),
+            display_name: display_name.clone(),
+            is_dir,
+            size_bytes,
+            access_mode,
+            protocol: "http_webdav".to_string(),
+            urls: urls.clone(),
+            token,
+            created_at: now,
+            expires_at,
+            revoked: false,
+        };
+
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let msg = ChatMessage {
+            id: message_id,
+            conversation_id: conv.id.clone(),
+            sender_peer_id: local_peer_id.clone(),
+            sender_name: sender_name.to_string(),
+            is_outgoing: true,
+            kind: MessageKind::FileShare,
+            body: display_name.clone(),
+            file_name: Some(display_name.clone()),
+            file_size: Some(size_bytes as i64),
+            file_sha256: None,
+            local_path: Some(canonical.to_string_lossy().to_string()),
+            transfer_state: Some("sharing".to_string()),
+            transfer_progress: 1.0,
+            share_id: Some(share_id.clone()),
+            created_at: now,
+            delivery_state: "sent".to_string(),
+        };
+
+        let share_meta = ChatShareMeta {
+            share_id,
+            display_name,
+            is_dir,
+            size_bytes,
+            access_mode: access_mode.as_str().to_string(),
+            protocol: "http_webdav".to_string(),
+            urls,
+            expires_at,
+        };
+
+        {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            storage.save_file_share(&share)?;
+            storage.save_chat_message(&msg, false)?;
+        }
+
+        let envelope =
+            build_wire_envelope(&conv, Some(&local_peer_id), &msg, None, Some(share_meta));
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.register_local_share(grant);
+            engine.send_chat_message(conv.member_peer_ids.clone(), envelope, None);
+        }
+
+        Ok((share, msg))
+    }
+
+    /// Immediately revokes a network share locally (410 Gone on HTTP/WebDAV) and notifies conversation peers.
+    pub fn revoke_file_share(&self, share_id: &str) -> Result<(), CoreError> {
+        let existing = {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            let found = storage.get_file_share(share_id)?;
+            storage.revoke_file_share(share_id)?;
+            found
+        };
+
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.revoke_local_share(share_id);
+            if let Some(share) = existing
+                && share.is_local
+                && let Ok(Some(conv)) = self.get_conversation(&share.conversation_id)
+            {
+                engine.send_share_revoked(conv.member_peer_ids, share.id, share.conversation_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Switches a local network share between [`ShareAccessMode::ReadOnly`] and [`ShareAccessMode::ReadWrite`].
+    pub fn set_file_share_access_mode(
+        &self,
+        share_id: &str,
+        mode: ShareAccessMode,
+    ) -> Result<(), CoreError> {
+        let existing = {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            let found = storage.get_file_share(share_id)?;
+            storage.update_file_share_access_mode(share_id, mode)?;
+            found
+        };
+
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.set_local_share_read_write(share_id, mode.is_read_write());
+            if let Some(share) = existing
+                && share.is_local
+                && let Ok(Some(conv)) = self.get_conversation(&share.conversation_id)
+            {
+                engine.send_share_access_changed(
+                    conv.member_peer_ids,
+                    share.id,
+                    share.conversation_id,
+                    mode.as_str().to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 fn build_wire_envelope(
@@ -1106,6 +1358,7 @@ fn build_wire_envelope(
     local_peer_id: Option<&str>,
     msg: &ChatMessage,
     file_meta: Option<ChatFileMeta>,
+    share_meta: Option<ChatShareMeta>,
 ) -> ChatEnvelope {
     let mut wire_members = conv.member_peer_ids.clone();
     if let Some(local) = local_peer_id
@@ -1123,6 +1376,7 @@ fn build_wire_envelope(
         kind: msg.kind.as_str().to_string(),
         body: msg.body.clone(),
         file_meta,
+        share_meta,
         created_at: msg.created_at,
     }
 }

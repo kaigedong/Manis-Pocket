@@ -73,15 +73,18 @@ pub enum MessageKind {
     Image,
     /// Full file copy transferred peer-to-peer.
     FileCopy,
+    /// Zero-download network file/directory share over HTTP Range + WebDAV.
+    FileShare,
 }
 
 impl MessageKind {
-    /// Canonical string persisted in SQLite (`"text"`, `"image"`, or `"file_copy"`).
+    /// Canonical string persisted in SQLite (`"text"`, `"image"`, `"file_copy"`, or `"file_share"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Image => "image",
             Self::FileCopy => "file_copy",
+            Self::FileShare => "file_share",
         }
     }
 
@@ -90,8 +93,97 @@ impl MessageKind {
         match raw.trim() {
             "image" => Self::Image,
             "file_copy" => Self::FileCopy,
+            "file_share" => Self::FileShare,
             _ => Self::Text,
         }
+    }
+}
+
+/// Access permission tier granted to a network file/directory share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShareAccessMode {
+    /// Default safe mode: remote peers can browse, stream, and read without modifying host files.
+    #[default]
+    ReadOnly,
+    /// Collaborative mode: remote peers can also create, edit, rename, and delete within the shared root.
+    ReadWrite,
+}
+
+impl ShareAccessMode {
+    /// Canonical string persisted in SQLite and sent on the wire (`"read_only"` or `"read_write"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::ReadWrite => "read_write",
+        }
+    }
+
+    /// Parses a persisted or wire access mode, defaulting safely to [`Self::ReadOnly`].
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "read_write" => Self::ReadWrite,
+            _ => Self::ReadOnly,
+        }
+    }
+
+    /// Returns whether mutating WebDAV operations are permitted.
+    pub fn is_read_write(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+}
+
+/// A zero-download network share hosted locally or received from a paired peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileShare {
+    /// Stable share identifier (`shr:<uuid>`).
+    pub id: String,
+    /// Conversation in which this share was announced.
+    pub conversation_id: String,
+    /// Peer ID of the device hosting the shared path.
+    pub owner_peer_id: String,
+    /// Human-readable device name of the host.
+    pub owner_name: String,
+    /// True if hosted by this device; false if received from a remote peer.
+    pub is_local: bool,
+    /// Canonical local filesystem path (present only for local shares).
+    pub root_path: Option<String>,
+    /// Display name of the shared file or directory.
+    pub display_name: String,
+    /// True if the shared path is a directory (WebDAV mountable).
+    pub is_dir: bool,
+    /// Byte size of the shared file (or 0 for directories).
+    pub size_bytes: u64,
+    /// Permission level (`ReadOnly` vs `ReadWrite`).
+    pub access_mode: ShareAccessMode,
+    /// Transport protocol label (`"http_webdav"`).
+    pub protocol: String,
+    /// Ordered reachable HTTP/WebDAV URLs (LAN first, then overlay/loopback).
+    pub urls: Vec<String>,
+    /// Random capability token embedded in the share URLs (local shares only).
+    pub token: String,
+    /// Creation time in Unix epoch milliseconds.
+    pub created_at: i64,
+    /// Optional expiry timestamp in Unix epoch milliseconds.
+    pub expires_at: Option<i64>,
+    /// True once the host has revoked this share.
+    pub revoked: bool,
+}
+
+impl FileShare {
+    /// Returns the preferred primary URL for opening, streaming, or mounting this share.
+    pub fn primary_url(&self) -> Option<&str> {
+        self.urls.first().map(String::as_str)
+    }
+
+    /// Returns whether this share is currently active (not revoked and not expired).
+    pub fn is_active(&self) -> bool {
+        if self.revoked {
+            return false;
+        }
+        if let Some(exp) = self.expires_at {
+            return chrono::Utc::now().timestamp_millis() < exp;
+        }
+        true
     }
 }
 
@@ -142,11 +234,11 @@ pub struct ChatMessage {
     pub sender_name: String,
     /// True if originated on this device.
     pub is_outgoing: bool,
-    /// Payload kind (`text`, `image`, `file_copy`).
+    /// Payload kind (`text`, `image`, `file_copy`, `file_share`).
     pub kind: MessageKind,
     /// Text body, caption, or fallback filename.
     pub body: String,
-    /// Original filename for image or file transfers.
+    /// Original filename for image, file copy, or network share messages.
     pub file_name: Option<String>,
     /// File byte size when known.
     pub file_size: Option<i64>,
@@ -158,6 +250,9 @@ pub struct ChatMessage {
     pub transfer_state: Option<String>,
     /// Transfer completion fraction in `[0.0, 1.0]`.
     pub transfer_progress: f64,
+    /// Optional reference into `file_shares.id` when `kind == MessageKind::FileShare`.
+    #[serde(default)]
+    pub share_id: Option<String>,
     /// Creation time in Unix epoch milliseconds.
     pub created_at: i64,
     /// Message delivery state (`"pending"`, `"sent"`, `"delivered"`, `"failed"`).
@@ -190,6 +285,11 @@ pub enum ChatSyncEvent {
     TransferUpdated {
         /// Message whose attachment progress changed.
         message_id: String,
+    },
+    /// A network share was created, updated (RO/RW), or revoked.
+    ShareUpdated {
+        /// Share identifier affected.
+        share_id: String,
     },
 }
 

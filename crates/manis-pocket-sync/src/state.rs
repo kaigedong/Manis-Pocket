@@ -125,6 +125,19 @@ pub enum SyncCommand {
         envelope: ChatEnvelope,
         source_path: PathBuf,
     },
+    /// Broadcasts instant revocation of a network share to conversation peers.
+    SendShareRevoked {
+        target_peers: Vec<String>,
+        share_id: String,
+        conversation_id: String,
+    },
+    /// Broadcasts an access-mode update (`read_only` / `read_write`) for a network share.
+    SendShareAccessChanged {
+        target_peers: Vec<String>,
+        share_id: String,
+        conversation_id: String,
+        access_mode: String,
+    },
     /// Send a file chunk to a peer.
     SendFileChunk {
         peer_id: String,

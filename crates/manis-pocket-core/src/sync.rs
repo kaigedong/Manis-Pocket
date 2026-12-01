@@ -1,19 +1,23 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine;
 use manis_pocket_sync::register::{ClipboardValue, SHAREABLE_IMAGE_MIME};
 use manis_pocket_sync::{
-    ChatEnvelope, NetworkManager, SharedState, SyncCommand, SyncEvent, SyncState,
+    ChatEnvelope, NetworkManager, ShareGrant, ShareRegistry, ShareServer, SharedState, SyncCommand,
+    SyncEvent, SyncState, configured_share_port,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::chat::{
-    ChatMessage, ChatSyncEvent, Conversation, ConversationKind, MessageKind, dm_conversation_id,
-    sanitize_file_name,
+    ChatMessage, ChatSyncEvent, Conversation, ConversationKind, FileShare, MessageKind,
+    ShareAccessMode, dm_conversation_id, sanitize_file_name,
 };
 use crate::model::{ClipboardContent, ClipboardItem, CoreError};
 use crate::platform::ClipboardObserver;
@@ -72,6 +76,12 @@ pub struct SyncEngine {
     local_peer_id: String,
     /// Live set of currently connected peer IDs (updated from events).
     connected_peers: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Active network file-share grant registry backed by the embedded HTTP/WebDAV server.
+    share_registry: ShareRegistry,
+    /// Bound TCP port of the embedded HTTP/WebDAV share server (0 if failed to bind).
+    share_port: Arc<AtomicU16>,
+    /// Non-loopback IPv4 addresses advertised by this host (ordered LAN first).
+    advertised_hosts: Arc<Mutex<Vec<String>>>,
 }
 
 impl SyncEngine {
@@ -115,8 +125,36 @@ impl SyncEngine {
 
         let connected = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let connected_clone = connected.clone();
+        let advertised_hosts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let advertised_hosts_cb = advertised_hosts.clone();
+        let share_registry = ShareRegistry::new();
+        let share_port = Arc::new(AtomicU16::new(0));
         let inbound_files: Arc<Mutex<HashMap<String, InboundFileAssembly>>> =
             Arc::new(Mutex::new(HashMap::new()));
+
+        // Restore any active local network shares persisted before restart.
+        if let Ok(guard) = storage.lock()
+            && let Ok(shares) = guard.list_file_shares()
+        {
+            for share in shares {
+                if share.is_local
+                    && share.is_active()
+                    && let Some(ref root) = share.root_path
+                    && let Ok(canonical_root) = std::fs::canonicalize(root)
+                {
+                    share_registry.register(ShareGrant {
+                        share_id: share.id,
+                        token: share.token,
+                        canonical_root,
+                        display_name: share.display_name,
+                        is_dir: share.is_dir,
+                        read_write: share.access_mode.is_read_write(),
+                        expires_at: share.expires_at,
+                        revoked: false,
+                    });
+                }
+            }
+        }
 
         // Register the unified event callback — dispatches clipboard events to
         // `ClipboardObserver` and persists/notifies chat & file transfer events.
@@ -218,6 +256,7 @@ impl SyncEngine {
                                 obs.on_pairing_complete(peer_id, success);
                             }
                             SyncEvent::Listening { address } => {
+                                record_listening_ipv4(&advertised_hosts_cb, &address);
                                 obs.on_listening(address);
                             }
                             SyncEvent::Error { code, message } => {
@@ -364,6 +403,29 @@ impl SyncEngine {
                                     ChatSyncEvent::TransferUpdated { message_id },
                                 );
                             }
+                            SyncEvent::ChatShareRevoked { share_id, .. } => {
+                                if let Ok(guard) = storage.lock() {
+                                    let _ = guard.revoke_file_share(&share_id);
+                                }
+                                notify_chat(
+                                    &chat_listener,
+                                    ChatSyncEvent::ShareUpdated { share_id },
+                                );
+                            }
+                            SyncEvent::ChatShareAccessChanged {
+                                share_id,
+                                access_mode,
+                                ..
+                            } => {
+                                let mode = ShareAccessMode::parse(&access_mode);
+                                if let Ok(guard) = storage.lock() {
+                                    let _ = guard.update_file_share_access_mode(&share_id, mode);
+                                }
+                                notify_chat(
+                                    &chat_listener,
+                                    ChatSyncEvent::ShareUpdated { share_id },
+                                );
+                            }
                         }
                     }
                 }));
@@ -372,12 +434,34 @@ impl SyncEngine {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let net_state = state.clone();
         let startup_observer = obs.clone();
+        let server_registry = share_registry.clone();
+        let share_port_thread = share_port.clone();
+        let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
 
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Runtime::new() {
                 Ok(rt) => rt,
-                Err(_) => return,
+                Err(_) => {
+                    let _ = port_tx.send(0);
+                    return;
+                }
             };
+            // Start the embedded HTTP Range + WebDAV share server on the same Tokio runtime.
+            let _share_server = rt.block_on(async {
+                match ShareServer::start(configured_share_port(), server_registry).await {
+                    Ok(server) => {
+                        let bound = server.port();
+                        share_port_thread.store(bound, Ordering::Relaxed);
+                        let _ = port_tx.send(bound);
+                        Some(server)
+                    }
+                    Err(e) => {
+                        log::warn!("ShareServer failed to start: {e}");
+                        let _ = port_tx.send(0);
+                        None
+                    }
+                }
+            });
             // The swarm opens sockets while it is built: on Linux mDNS resolves
             // interfaces through netlink, which needs a Tokio reactor context and
             // panics without one. Enter the runtime before constructing it.
@@ -406,6 +490,8 @@ impl SyncEngine {
             rt.block_on(mgr.run());
         });
 
+        let _ = port_rx.recv_timeout(Duration::from_secs(3));
+
         // Send StartDiscovery so peers can find us
         if let Err(e) = command_tx.send(SyncCommand::StartDiscovery) {
             log::error!("SyncEngine: failed to send StartDiscovery: {:?}", e);
@@ -418,6 +504,9 @@ impl SyncEngine {
                 observer: obs,
                 local_peer_id,
                 connected_peers: connected,
+                share_registry,
+                share_port,
+                advertised_hosts,
             },
             keypair_bytes,
         ))
@@ -545,6 +634,78 @@ impl SyncEngine {
             target_peers,
             envelope,
             source_path,
+        });
+    }
+
+    // ── Network file shares (Phase 3) ─────────────────────────────
+
+    /// Returns the bound TCP port of the embedded HTTP Range + WebDAV share server.
+    pub fn share_port(&self) -> u16 {
+        self.share_port.load(Ordering::Relaxed)
+    }
+
+    /// Returns reachable IPv4 host addresses ordered with LAN interfaces first.
+    pub fn advertised_hosts(&self) -> Vec<String> {
+        if let Ok(raw) = std::env::var("MANIS_POCKET_SHARE_HOST") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return vec![trimmed.to_string()];
+            }
+        }
+        let hosts = self
+            .advertised_hosts
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if hosts.is_empty() {
+            vec!["127.0.0.1".to_string()]
+        } else {
+            hosts
+        }
+    }
+
+    /// Registers a local path grant in the running embedded HTTP/WebDAV share server.
+    pub fn register_local_share(&self, grant: ShareGrant) {
+        self.share_registry.register(grant);
+    }
+
+    /// Immediately revokes a local share in the embedded server (all subsequent HTTP/WebDAV requests get `410 Gone`).
+    pub fn revoke_local_share(&self, share_id: &str) {
+        self.share_registry.revoke(share_id);
+    }
+
+    /// Updates a local share's read/write capability in the embedded server immediately.
+    pub fn set_local_share_read_write(&self, share_id: &str, read_write: bool) {
+        self.share_registry.set_read_write(share_id, read_write);
+    }
+
+    /// Broadcasts share revocation to conversation peers over the chat protocol.
+    pub fn send_share_revoked(
+        &self,
+        target_peers: Vec<String>,
+        share_id: String,
+        conversation_id: String,
+    ) {
+        self.send(SyncCommand::SendShareRevoked {
+            target_peers,
+            share_id,
+            conversation_id,
+        });
+    }
+
+    /// Broadcasts an access-mode update (`read_only` / `read_write`) to conversation peers.
+    pub fn send_share_access_changed(
+        &self,
+        target_peers: Vec<String>,
+        share_id: String,
+        conversation_id: String,
+        access_mode: String,
+    ) {
+        self.send(SyncCommand::SendShareAccessChanged {
+            target_peers,
+            share_id,
+            conversation_id,
+            access_mode,
         });
     }
 
@@ -825,6 +986,8 @@ fn handle_incoming_chat_message(
     let mut file_sha256: Option<String> = None;
     let mut transfer_state: Option<String> = None;
     let mut transfer_progress = 0.0_f64;
+    let mut share_id: Option<String> = None;
+    let mut incoming_share: Option<FileShare> = None;
 
     if msg_kind == MessageKind::Image
         && let Some(b64) = inline_b64
@@ -884,6 +1047,35 @@ fn handle_incoming_chat_message(
                 );
             }
         }
+    } else if msg_kind == MessageKind::FileShare
+        && let Some(meta) = envelope.share_meta
+    {
+        let safe_name = sanitize_file_name(&meta.display_name);
+        file_name = Some(safe_name.clone());
+        file_size = Some(meta.size_bytes as i64);
+        share_id = Some(meta.share_id.clone());
+        incoming_share = Some(FileShare {
+            id: meta.share_id,
+            conversation_id: conversation_id.clone(),
+            owner_peer_id: peer_id.to_string(),
+            owner_name: if envelope.sender_name.trim().is_empty() {
+                peer_id.to_string()
+            } else {
+                envelope.sender_name.clone()
+            },
+            is_local: false,
+            root_path: None,
+            display_name: safe_name,
+            is_dir: meta.is_dir,
+            size_bytes: meta.size_bytes,
+            access_mode: ShareAccessMode::parse(&meta.access_mode),
+            protocol: meta.protocol,
+            urls: meta.urls,
+            token: String::new(),
+            created_at: envelope.created_at,
+            expires_at: meta.expires_at,
+            revoked: false,
+        });
     }
 
     let conv = Conversation {
@@ -910,15 +1102,22 @@ fn handle_incoming_chat_message(
         local_path,
         transfer_state,
         transfer_progress,
+        share_id: share_id.clone(),
         created_at: envelope.created_at,
         delivery_state: "delivered".to_string(),
     };
 
     if let Ok(guard) = storage.lock() {
         let _ = guard.upsert_conversation(&conv);
+        if let Some(ref share) = incoming_share {
+            let _ = guard.save_file_share(share);
+        }
         let _ = guard.save_chat_message(&msg, true);
     }
 
+    if let Some(id) = share_id {
+        notify_chat(chat_listener, ChatSyncEvent::ShareUpdated { share_id: id });
+    }
     notify_chat(
         chat_listener,
         ChatSyncEvent::MessageReceived {
@@ -926,6 +1125,48 @@ fn handle_incoming_chat_message(
             message_id: envelope.message_id,
         },
     );
+}
+
+fn record_listening_ipv4(hosts: &Arc<Mutex<Vec<String>>>, multiaddr: &str) {
+    let mut parts = multiaddr.split('/');
+    let mut ipv4: Option<Ipv4Addr> = None;
+    while let Some(seg) = parts.next() {
+        if seg == "ip4" {
+            if let Some(raw_ip) = parts.next()
+                && let Ok(parsed) = raw_ip.parse::<Ipv4Addr>()
+            {
+                ipv4 = Some(parsed);
+            }
+            break;
+        }
+    }
+    let Some(ip) = ipv4 else {
+        return;
+    };
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+        return;
+    }
+    let ip_str = ip.to_string();
+    if let Ok(mut list) = hosts.lock()
+        && !list.contains(&ip_str)
+    {
+        list.push(ip_str);
+        list.sort_by_key(|addr| ipv4_priority(addr));
+    }
+}
+
+fn ipv4_priority(addr: &str) -> (u8, String) {
+    let Ok(ip) = addr.parse::<Ipv4Addr>() else {
+        return (9, addr.to_string());
+    };
+    let octets = ip.octets();
+    let rank = match octets {
+        [192, 168, ..] => 0,
+        [172, b, ..] if (16..=31).contains(&b) => 1,
+        [10, ..] => 2,
+        _ => 3,
+    };
+    (rank, addr.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]

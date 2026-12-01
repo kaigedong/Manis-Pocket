@@ -1105,6 +1105,26 @@ impl NetworkManager {
             } => {
                 self.send_chat_file(target_peers, envelope, &source_path);
             }
+            SyncCommand::SendShareRevoked {
+                target_peers,
+                share_id,
+                conversation_id,
+            } => {
+                self.send_share_revoked(target_peers, &share_id, &conversation_id);
+            }
+            SyncCommand::SendShareAccessChanged {
+                target_peers,
+                share_id,
+                conversation_id,
+                access_mode,
+            } => {
+                self.send_share_access_changed(
+                    target_peers,
+                    &share_id,
+                    &conversation_id,
+                    &access_mode,
+                );
+            }
             SyncCommand::SendFileChunk {
                 peer_id,
                 request_id,
@@ -1364,6 +1384,30 @@ impl NetworkManager {
                 });
                 self.respond_chat(channel, true, None);
             }
+            ChatWireRequest::ShareRevoked {
+                share_id,
+                conversation_id,
+            } => {
+                self.state_emit(&SyncEvent::ChatShareRevoked {
+                    peer_id: peer.to_string(),
+                    share_id,
+                    conversation_id,
+                });
+                self.respond_chat(channel, true, None);
+            }
+            ChatWireRequest::ShareAccessChanged {
+                share_id,
+                conversation_id,
+                access_mode,
+            } => {
+                self.state_emit(&SyncEvent::ChatShareAccessChanged {
+                    peer_id: peer.to_string(),
+                    share_id,
+                    conversation_id,
+                    access_mode,
+                });
+                self.respond_chat(channel, true, None);
+            }
         }
     }
 
@@ -1379,6 +1423,15 @@ impl NetworkManager {
         let ChatWireResponse::Ack { ok, error } = response;
         match ctx {
             OutboundChatContext::Message { message_id } => {
+                if !ok {
+                    self.emit_error(
+                        ErrorCode::Network,
+                        format!(
+                            "Chat message {message_id} rejected by {peer}: {}",
+                            error.as_deref().unwrap_or("unknown")
+                        ),
+                    );
+                }
                 self.state_emit(&SyncEvent::ChatDeliveryUpdated {
                     message_id,
                     peer_id: peer.to_string(),
@@ -1463,6 +1516,10 @@ impl NetworkManager {
         };
         match ctx {
             OutboundChatContext::Message { message_id } => {
+                self.emit_error(
+                    ErrorCode::Network,
+                    format!("Chat outbound failure to {peer} for {message_id}: {error}"),
+                );
                 self.state_emit(&SyncEvent::ChatDeliveryUpdated {
                     message_id,
                     peer_id: peer.to_string(),
@@ -1549,6 +1606,60 @@ impl NetworkManager {
                     title: title.to_string(),
                     member_peer_ids: member_peer_ids.to_owned(),
                     created_at,
+                },
+            );
+        }
+    }
+
+    fn send_share_revoked(
+        &mut self,
+        target_peers: Vec<String>,
+        share_id: &str,
+        conversation_id: &str,
+    ) {
+        for raw_id in target_peers {
+            let Ok(peer) = raw_id.parse::<PeerId>() else {
+                continue;
+            };
+            if peer == self.local_peer_id
+                || !self.paired_peers.contains(&peer)
+                || !self.swarm.is_connected(&peer)
+            {
+                continue;
+            }
+            self.swarm.behaviour_mut().chat.send_request(
+                &peer,
+                ChatWireRequest::ShareRevoked {
+                    share_id: share_id.to_string(),
+                    conversation_id: conversation_id.to_string(),
+                },
+            );
+        }
+    }
+
+    fn send_share_access_changed(
+        &mut self,
+        target_peers: Vec<String>,
+        share_id: &str,
+        conversation_id: &str,
+        access_mode: &str,
+    ) {
+        for raw_id in target_peers {
+            let Ok(peer) = raw_id.parse::<PeerId>() else {
+                continue;
+            };
+            if peer == self.local_peer_id
+                || !self.paired_peers.contains(&peer)
+                || !self.swarm.is_connected(&peer)
+            {
+                continue;
+            }
+            self.swarm.behaviour_mut().chat.send_request(
+                &peer,
+                ChatWireRequest::ShareAccessChanged {
+                    share_id: share_id.to_string(),
+                    conversation_id: conversation_id.to_string(),
+                    access_mode: access_mode.to_string(),
                 },
             );
         }
@@ -2020,6 +2131,7 @@ mod tests {
                     kind: "text".into(),
                     body: "hello from MacBook".into(),
                     file_meta: None,
+                    share_meta: None,
                     created_at: 1_700_000_001_000,
                 },
                 inline_bytes: None,
@@ -2045,6 +2157,7 @@ mod tests {
                         total_chunks,
                         chunk_size: CHAT_FILE_CHUNK_BYTES as u32,
                     }),
+                    share_meta: None,
                     created_at: 1_700_000_002_000,
                 },
                 source_path: sample_path.clone(),

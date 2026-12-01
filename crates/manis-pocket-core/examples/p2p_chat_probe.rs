@@ -11,15 +11,18 @@
 //!     send --db /tmp/manis-e2e/tx.db --name MacBook \
 //!     --dial /ip4/192.168.3.12/tcp/39774 --peer <RECEIVER_PEER_ID> --file /tmp/manis-e2e/payload-26m.bin
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use manis_pocket_core::chat::{ChatSyncEvent, TrustTier};
+use manis_pocket_core::chat::{ChatSyncEvent, ShareAccessMode, TrustTier};
 use manis_pocket_core::history::HistoryManager;
 use manis_pocket_core::model::{ClipboardContent, ClipboardItem};
 use manis_pocket_core::platform::ClipboardObserver;
+use sha2::{Digest, Sha256};
 
 struct ProbeObserver {
     history: Arc<HistoryManager>,
@@ -158,6 +161,9 @@ fn main() {
                 ChatSyncEvent::TransferUpdated { message_id } => {
                     println!("CHAT transfer_updated msg={message_id}");
                 }
+                ChatSyncEvent::ShareUpdated { share_id } => {
+                    println!("CHAT share_updated share={share_id}");
+                }
             }
         }));
     }
@@ -194,8 +200,19 @@ fn main() {
             &paired_ok,
             Duration::from_secs(timeout_secs),
         ),
+        "share-listen" => run_share_listen(&history, &args, Duration::from_secs(timeout_secs)),
+        "share-host" => run_share_host(
+            &history,
+            &name,
+            &args,
+            &connected_peers,
+            &paired_ok,
+            Duration::from_secs(timeout_secs),
+        ),
         _ => {
-            eprintln!("Usage: p2p_chat_probe <listen|send> --db <path> ...");
+            eprintln!(
+                "Usage: p2p_chat_probe <listen|send|share-listen|share-host> --db <path> ..."
+            );
             std::process::exit(2);
         }
     }
@@ -290,6 +307,8 @@ fn run_send(
         paired_ok.load(Ordering::SeqCst),
         "pairing handshake did not complete"
     );
+    // Let the remote peer finish processing our gossipsub Confirm before sending chat frames.
+    std::thread::sleep(Duration::from_millis(600));
 
     // Switch remote peer to Friend tier -> clipboard sync MUST be isolated!
     history
@@ -354,4 +373,262 @@ fn run_send(
     eprintln!("SEND_TIMEOUT waiting for delivery + file transfer completion");
     let _ = history.stop_sync();
     std::process::exit(1);
+}
+
+fn run_share_listen(history: &Arc<HistoryManager>, args: &[String], timeout: Duration) {
+    let expect_slice_sha256 =
+        arg_value(args, "--expect-slice-sha256").expect("missing --expect-slice-sha256 <hex>");
+    let deadline = Instant::now() + timeout;
+
+    let (ro_share, rw_share) = loop {
+        assert!(
+            Instant::now() < deadline,
+            "SHARE_LISTEN_TIMEOUT waiting for RO + RW shares"
+        );
+        if let Ok(shares) = history.list_file_shares() {
+            let ro = shares.iter().find(|s| !s.is_local && !s.is_dir).cloned();
+            let rw = shares
+                .iter()
+                .find(|s| !s.is_local && s.is_dir && s.access_mode == ShareAccessMode::ReadWrite)
+                .cloned();
+            if let (Some(ro), Some(rw)) = (ro, rw) {
+                break (ro, rw);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    let ro_url = ro_share
+        .primary_url()
+        .expect("RO share missing URL")
+        .to_string();
+    let rw_url = rw_share
+        .primary_url()
+        .expect("RW share missing URL")
+        .to_string();
+    println!("SHARE_RECEIVED ro_id={} ro_url={ro_url}", ro_share.id);
+    println!("SHARE_RECEIVED rw_id={} rw_url={rw_url}", rw_share.id);
+    let _ = std::io::stdout().flush();
+
+    // 1) HTTP Range seek on 26 MiB file (1 MiB slice starting at 10 MiB mark).
+    let (status, head, body) =
+        http_request("GET", &ro_url, &[("Range", "bytes=10485760-11534335")], &[]);
+    assert_eq!(
+        status, 206,
+        "expected 206 Partial Content, got {status}\n{head}"
+    );
+    assert_eq!(body.len(), 1_048_576, "expected 1 MiB slice");
+    let got_sha = hex_sha256(&body);
+    assert_eq!(
+        got_sha, expect_slice_sha256,
+        "1 MiB Range slice SHA-256 mismatch"
+    );
+
+    // 2) Mutating PUT against Read-Only share MUST fail with 403 Forbidden.
+    let (put_ro_status, put_ro_head, _) = http_request("PUT", &ro_url, &[], b"forbidden");
+    assert_eq!(
+        put_ro_status, 403,
+        "expected 403 Forbidden on RO PUT, got {put_ro_status}\n{put_ro_head}"
+    );
+
+    // 3) WebDAV PROPFIND Depth:1 against RW directory share.
+    let (prop_status, prop_head, prop_body) =
+        http_request("PROPFIND", &rw_url, &[("Depth", "1")], &[]);
+    let prop_text = String::from_utf8_lossy(&prop_body);
+    assert_eq!(
+        prop_status, 207,
+        "expected 207 Multi-Status, got {prop_status}\n{prop_head}"
+    );
+    assert!(
+        prop_text.contains("<D:multistatus") && prop_text.contains("seed.txt"),
+        "PROPFIND body missing expected entries: {prop_text}"
+    );
+
+    // 4) WebDAV PUT new file into RW directory share -> lands on Mac disk!
+    let put_url = format!("{rw_url}from-omarchy2.txt");
+    let payload = b"written-over-lan-webdav-from-omarchy2";
+    let (put_rw_status, put_rw_head, _) = http_request("PUT", &put_url, &[], payload);
+    assert!(
+        put_rw_status == 201 || put_rw_status == 204,
+        "expected 201/204 on RW PUT, got {put_rw_status}\n{put_rw_head}"
+    );
+
+    // 5) Wait for Mac to revoke RO share via libp2p ChatShareRevoked, then verify HTTP 410 Gone.
+    let mut saw_revoked = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(updated)) = history.get_file_share(&ro_share.id)
+            && updated.revoked
+        {
+            saw_revoked = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(saw_revoked, "did not receive ChatShareRevoked over libp2p");
+
+    let (revoked_status, revoked_head, _) = http_request("GET", &ro_url, &[], &[]);
+    assert_eq!(
+        revoked_status, 410,
+        "expected 410 Gone after revocation, got {revoked_status}\n{revoked_head}"
+    );
+
+    println!(
+        "SHARE_E2E_OK range_206=ok slice_sha256={got_sha} ro_403=ok dav_propfind_207=ok dav_put_201=ok revoke_410=ok"
+    );
+    let _ = history.stop_sync();
+}
+
+fn run_share_host(
+    history: &Arc<HistoryManager>,
+    name: &str,
+    args: &[String],
+    connected_peers: &Arc<Mutex<Vec<String>>>,
+    paired_ok: &Arc<AtomicBool>,
+    timeout: Duration,
+) {
+    let dial = arg_value(args, "--dial").expect("missing --dial <multiaddr>");
+    let remote_peer = arg_value(args, "--peer").expect("missing --peer <peer_id>");
+    let ro_file = PathBuf::from(arg_value(args, "--ro-file").expect("missing --ro-file <path>"));
+    let rw_dir = PathBuf::from(arg_value(args, "--rw-dir").expect("missing --rw-dir <path>"));
+
+    history.sync_add_peer_address(dial);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if connected_peers
+            .lock()
+            .map(|l| l.iter().any(|p| p == &remote_peer))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        connected_peers
+            .lock()
+            .map(|l| l.iter().any(|p| p == &remote_peer))
+            .unwrap_or(false),
+        "failed to connect to {remote_peer}"
+    );
+
+    std::thread::sleep(Duration::from_millis(800));
+    history.sync_request_pairing(remote_peer.clone());
+    let pair_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < pair_deadline && !paired_ok.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        paired_ok.load(Ordering::SeqCst),
+        "pairing handshake did not complete"
+    );
+    // Let the remote peer finish processing our gossipsub Confirm before sending chat frames.
+    std::thread::sleep(Duration::from_millis(600));
+
+    let dm = history
+        .ensure_dm_conversation(&remote_peer, "Omarchy2")
+        .expect("create DM");
+    let (ro_share, _) = history
+        .share_path_in_conversation(&dm.id, name, &ro_file, ShareAccessMode::ReadOnly, None)
+        .expect("share RO file");
+    let (rw_share, _) = history
+        .share_path_in_conversation(&dm.id, name, &rw_dir, ShareAccessMode::ReadWrite, None)
+        .expect("share RW dir");
+
+    println!(
+        "SHARE_HOSTED port={} ro_id={} ro_url={} rw_id={} rw_url={}",
+        history.sync_share_port().unwrap_or(0),
+        ro_share.id,
+        ro_share.primary_url().unwrap_or(""),
+        rw_share.id,
+        rw_share.primary_url().unwrap_or("")
+    );
+    let _ = std::io::stdout().flush();
+
+    // Wait for Omarchy2 to write `from-omarchy2.txt` via WebDAV PUT into our RW shared directory.
+    let expected_written = rw_dir.join("from-omarchy2.txt");
+    let expected_content = "written-over-lan-webdav-from-omarchy2";
+    let wait_deadline = Instant::now() + timeout;
+    loop {
+        assert!(
+            Instant::now() < wait_deadline,
+            "SHARE_HOST_TIMEOUT waiting for WebDAV PUT from Omarchy2"
+        );
+        if let Ok(content) = std::fs::read_to_string(&expected_written)
+            && content == expected_content
+        {
+            println!("HOST_VERIFIED_RW_WRITE bytes={}", content.len());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Immediately revoke RO share -> libp2p sends ChatShareRevoked & ShareServer flips to 410 Gone.
+    history
+        .revoke_file_share(&ro_share.id)
+        .expect("revoke RO share");
+    println!("HOST_REVOKED_RO share_id={}", ro_share.id);
+    let _ = std::io::stdout().flush();
+
+    // Keep embedded ShareServer alive briefly so Omarchy2 can verify 410 Gone.
+    std::thread::sleep(Duration::from_secs(4));
+    let _ = history.stop_sync();
+}
+
+fn http_request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let stripped = url.strip_prefix("http://").expect("only http:// URLs");
+    let (host_port, path) = match stripped.find('/') {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, "/"),
+    };
+    let mut stream = TcpStream::connect(host_port)
+        .unwrap_or_else(|e| panic!("TCP connect to {host_port} failed: {e}"));
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() || method == "PUT" {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).expect("write HTTP header");
+    if !body.is_empty() {
+        stream.write_all(body).expect("write HTTP body");
+    }
+    stream.flush().ok();
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).expect("read HTTP response");
+    let split = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response missing CRLFCRLF");
+    let head = String::from_utf8_lossy(&resp[..split]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head, resp[split + 4..].to_vec())
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }

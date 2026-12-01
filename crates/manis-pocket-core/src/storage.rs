@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::chat::{
-    ChatMessage, Conversation, ConversationKind, MessageKind, PairedPeerRecord, TrustTier,
+    ChatMessage, Conversation, ConversationKind, FileShare, MessageKind, PairedPeerRecord,
+    ShareAccessMode, TrustTier,
 };
 use crate::model::{ClipboardContent, ClipboardItem, CoreError};
 
@@ -244,6 +245,50 @@ impl Storage {
                         ON chat_messages(conversation_id, created_at ASC);
 
                     INSERT INTO schema_version (version) VALUES (8);",
+                )
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        }
+
+        if current_version < 9 {
+            // Multi-device hub Phase 3: zero-download HTTP Range + WebDAV file shares.
+            self.conn
+                .execute("ALTER TABLE chat_messages ADD COLUMN share_id TEXT", [])
+                .or_else(|e| {
+                    if e.to_string().contains("duplicate column name") {
+                        Ok(0)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+
+            self.conn
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS file_shares (
+                        id TEXT PRIMARY KEY,
+                        conversation_id TEXT NOT NULL,
+                        owner_peer_id TEXT NOT NULL,
+                        owner_name TEXT NOT NULL DEFAULT '',
+                        is_local INTEGER NOT NULL DEFAULT 0,
+                        root_path TEXT,
+                        display_name TEXT NOT NULL,
+                        is_dir INTEGER NOT NULL DEFAULT 0,
+                        size_bytes INTEGER NOT NULL DEFAULT 0,
+                        access_mode TEXT NOT NULL DEFAULT 'read_only',
+                        protocol TEXT NOT NULL DEFAULT 'http_webdav',
+                        urls_json TEXT NOT NULL DEFAULT '[]',
+                        token TEXT NOT NULL DEFAULT '',
+                        created_at INTEGER NOT NULL,
+                        expires_at INTEGER,
+                        revoked INTEGER NOT NULL DEFAULT 0
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_file_shares_created
+                        ON file_shares(created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_file_shares_conv
+                        ON file_shares(conversation_id);
+
+                    INSERT INTO schema_version (version) VALUES (9);",
                 )
                 .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
         }
@@ -529,8 +574,8 @@ impl Storage {
                 "INSERT OR IGNORE INTO chat_messages (
                     id, conversation_id, sender_peer_id, sender_name, is_outgoing,
                     kind, body, file_name, file_size, file_sha256,
-                    local_path, transfer_state, transfer_progress, created_at, delivery_state
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    local_path, transfer_state, transfer_progress, share_id, created_at, delivery_state
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 rusqlite::params![
                     msg.id,
                     msg.conversation_id,
@@ -545,6 +590,7 @@ impl Storage {
                     msg.local_path,
                     msg.transfer_state,
                     msg.transfer_progress,
+                    msg.share_id,
                     msg.created_at,
                     msg.delivery_state,
                 ],
@@ -560,6 +606,12 @@ impl Storage {
             MessageKind::Image => format!("[图片] {}", msg.file_name.as_deref().unwrap_or("图片")),
             MessageKind::FileCopy => {
                 format!("[文件] {}", msg.file_name.as_deref().unwrap_or(&msg.body))
+            }
+            MessageKind::FileShare => {
+                format!(
+                    "[网络共享] {}",
+                    msg.file_name.as_deref().unwrap_or(&msg.body)
+                )
             }
         };
         let unread_delta: i64 = if increment_unread && !msg.is_outgoing {
@@ -596,7 +648,7 @@ impl Storage {
             .prepare(
                 "SELECT id, conversation_id, sender_peer_id, sender_name, is_outgoing != 0,
                         kind, body, file_name, file_size, file_sha256,
-                        local_path, transfer_state, transfer_progress, created_at, delivery_state
+                        local_path, transfer_state, transfer_progress, share_id, created_at, delivery_state
                  FROM (
                      SELECT * FROM chat_messages
                      WHERE conversation_id = ?1
@@ -627,7 +679,7 @@ impl Storage {
         let row = self.conn.query_row(
             "SELECT id, conversation_id, sender_peer_id, sender_name, is_outgoing != 0,
                     kind, body, file_name, file_size, file_sha256,
-                    local_path, transfer_state, transfer_progress, created_at, delivery_state
+                    local_path, transfer_state, transfer_progress, share_id, created_at, delivery_state
              FROM chat_messages WHERE id = ?1",
             rusqlite::params![message_id],
             Self::map_chat_message,
@@ -655,8 +707,9 @@ impl Storage {
             local_path: row.get(10)?,
             transfer_state: row.get(11)?,
             transfer_progress: row.get(12)?,
-            created_at: row.get(13)?,
-            delivery_state: row.get(14)?,
+            share_id: row.get(13)?,
+            created_at: row.get(14)?,
+            delivery_state: row.get(15)?,
         })
     }
 
@@ -705,6 +758,169 @@ impl Storage {
             )
             .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
         Ok(())
+    }
+
+    // ── Network file shares (Phase 3) ─────────────────────────
+
+    /// Inserts or replaces a network file/directory share record.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when serialization or SQLite write fails.
+    pub fn save_file_share(&self, share: &FileShare) -> Result<(), CoreError> {
+        let urls_json = serde_json::to_string(&share.urls)
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        self.conn
+            .execute(
+                "INSERT INTO file_shares (
+                    id, conversation_id, owner_peer_id, owner_name, is_local,
+                    root_path, display_name, is_dir, size_bytes, access_mode,
+                    protocol, urls_json, token, created_at, expires_at, revoked
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT(id) DO UPDATE SET
+                    owner_name = excluded.owner_name,
+                    access_mode = excluded.access_mode,
+                    urls_json = excluded.urls_json,
+                    expires_at = excluded.expires_at,
+                    revoked = excluded.revoked",
+                rusqlite::params![
+                    share.id,
+                    share.conversation_id,
+                    share.owner_peer_id,
+                    share.owner_name,
+                    share.is_local as i32,
+                    share.root_path,
+                    share.display_name,
+                    share.is_dir as i32,
+                    share.size_bytes as i64,
+                    share.access_mode.as_str(),
+                    share.protocol,
+                    urls_json,
+                    share.token,
+                    share.created_at,
+                    share.expires_at,
+                    share.revoked as i32,
+                ],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(())
+    }
+
+    /// Looks up a single network file share by its ID.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the query fails.
+    pub fn get_file_share(&self, share_id: &str) -> Result<Option<FileShare>, CoreError> {
+        let row = self.conn.query_row(
+            "SELECT id, conversation_id, owner_peer_id, owner_name, is_local != 0,
+                    root_path, display_name, is_dir != 0, size_bytes, access_mode,
+                    protocol, urls_json, token, created_at, expires_at, revoked != 0
+             FROM file_shares WHERE id = ?1",
+            rusqlite::params![share_id],
+            Self::map_file_share,
+        );
+        match row {
+            Ok(share) => Ok(Some(share)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(CoreError::Storage { msg: e.to_string() }),
+        }
+    }
+
+    /// Lists all local and remote network shares, newest first (active before revoked).
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the query fails.
+    pub fn list_file_shares(&self) -> Result<Vec<FileShare>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, conversation_id, owner_peer_id, owner_name, is_local != 0,
+                        root_path, display_name, is_dir != 0, size_bytes, access_mode,
+                        protocol, urls_json, token, created_at, expires_at, revoked != 0
+                 FROM file_shares
+                 ORDER BY revoked ASC, created_at DESC",
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        let rows = stmt
+            .query_map([], Self::map_file_share)
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        let mut shares = Vec::new();
+        for row in rows {
+            shares.push(row.map_err(|e| CoreError::Storage { msg: e.to_string() })?);
+        }
+        Ok(shares)
+    }
+
+    /// Marks a network share as revoked.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the update fails.
+    pub fn revoke_file_share(&self, share_id: &str) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "UPDATE file_shares SET revoked = 1 WHERE id = ?1",
+                rusqlite::params![share_id],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(())
+    }
+
+    /// Updates a network share's access mode (`read_only` vs `read_write`).
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the update fails.
+    pub fn update_file_share_access_mode(
+        &self,
+        share_id: &str,
+        access_mode: ShareAccessMode,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "UPDATE file_shares SET access_mode = ?2 WHERE id = ?1",
+                rusqlite::params![share_id, access_mode.as_str()],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(())
+    }
+
+    /// Updates a local share's advertised URLs (e.g. when the embedded server restarts on a new port).
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when serialization or SQLite write fails.
+    pub fn update_file_share_urls(&self, share_id: &str, urls: &[String]) -> Result<(), CoreError> {
+        let urls_json =
+            serde_json::to_string(urls).map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        self.conn
+            .execute(
+                "UPDATE file_shares SET urls_json = ?2 WHERE id = ?1",
+                rusqlite::params![share_id, urls_json],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(())
+    }
+
+    fn map_file_share(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileShare> {
+        let access_str: String = row.get(9)?;
+        let urls_json: String = row.get(11)?;
+        let urls: Vec<String> = serde_json::from_str(&urls_json).unwrap_or_default();
+        let size_raw: i64 = row.get(8)?;
+        Ok(FileShare {
+            id: row.get(0)?,
+            conversation_id: row.get(1)?,
+            owner_peer_id: row.get(2)?,
+            owner_name: row.get(3)?,
+            is_local: row.get(4)?,
+            root_path: row.get(5)?,
+            display_name: row.get(6)?,
+            is_dir: row.get(7)?,
+            size_bytes: size_raw.max(0) as u64,
+            access_mode: ShareAccessMode::parse(&access_str),
+            protocol: row.get(10)?,
+            urls,
+            token: row.get(12)?,
+            created_at: row.get(13)?,
+            expires_at: row.get(14)?,
+            revoked: row.get(15)?,
+        })
     }
 
     /// Marks a peer as an administrator.
@@ -1288,7 +1504,10 @@ fn content_hash(content: &ClipboardContent) -> String {
 #[cfg(test)]
 mod tests {
     use super::Storage;
-    use crate::chat::{ChatMessage, Conversation, ConversationKind, MessageKind, TrustTier};
+    use crate::chat::{
+        ChatMessage, Conversation, ConversationKind, FileShare, MessageKind, ShareAccessMode,
+        TrustTier,
+    };
 
     #[test]
     fn swiftdata_entries_are_imported_with_their_contents() {
@@ -1452,6 +1671,7 @@ mod tests {
             local_path: None,
             transfer_state: Some("receiving".into()),
             transfer_progress: 0.25,
+            share_id: None,
             created_at: 2000,
             delivery_state: "delivered".into(),
         };
@@ -1483,5 +1703,45 @@ mod tests {
                 .unread_count,
             0
         );
+    }
+
+    #[test]
+    fn file_shares_persist_toggle_mode_and_revoke() {
+        let storage = Storage::open(":memory:").unwrap();
+        let share = FileShare {
+            id: "shr:test-1".into(),
+            conversation_id: "dm:a:b".into(),
+            owner_peer_id: "peer-a".into(),
+            owner_name: "MacBook".into(),
+            is_local: true,
+            root_path: Some("/tmp/demo".into()),
+            display_name: "demo".into(),
+            is_dir: true,
+            size_bytes: 0,
+            access_mode: ShareAccessMode::ReadOnly,
+            protocol: "http_webdav".into(),
+            urls: vec!["http://192.168.3.101:39001/s/shr%3Atest-1/tok/".into()],
+            token: "tok".into(),
+            created_at: 5000,
+            expires_at: None,
+            revoked: false,
+        };
+        storage.save_file_share(&share).unwrap();
+
+        let loaded = storage.get_file_share("shr:test-1").unwrap().unwrap();
+        assert_eq!(loaded.access_mode, ShareAccessMode::ReadOnly);
+        assert!(loaded.is_dir);
+        assert!(!loaded.revoked);
+
+        storage
+            .update_file_share_access_mode("shr:test-1", ShareAccessMode::ReadWrite)
+            .unwrap();
+        let updated = storage.get_file_share("shr:test-1").unwrap().unwrap();
+        assert_eq!(updated.access_mode, ShareAccessMode::ReadWrite);
+
+        storage.revoke_file_share("shr:test-1").unwrap();
+        let revoked = storage.get_file_share("shr:test-1").unwrap().unwrap();
+        assert!(revoked.revoked);
+        assert!(!revoked.is_active());
     }
 }

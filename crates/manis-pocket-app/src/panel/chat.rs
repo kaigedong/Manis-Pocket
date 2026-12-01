@@ -11,7 +11,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable};
 use manis_pocket_core::chat::{
-    ChatMessage, Conversation, ConversationKind, MessageKind, TrustTier, format_byte_size,
+    ChatMessage, Conversation, ConversationKind, FileShare, MessageKind, ShareAccessMode,
+    TrustTier, format_byte_size,
 };
 
 use crate::gpui::{
@@ -25,14 +26,19 @@ use crate::panel::tabs::{
 };
 use crate::{h_flex, v_flex};
 
+const WARN_AMBER: u32 = 0xD97706;
+
 /// View model passed into [`render_chat_tab`] from `HistoryPanel`.
 pub(crate) struct ChatViewProps<'a> {
     pub(crate) snapshot: &'a DeviceSnapshot,
     pub(crate) conversations: &'a [Conversation],
     pub(crate) active_conversation_id: Option<&'a str>,
     pub(crate) messages: &'a [ChatMessage],
+    pub(crate) file_shares: &'a [FileShare],
     pub(crate) creating_group: bool,
     pub(crate) group_draft_members: &'a [String],
+    pub(crate) share_drawer_open: bool,
+    pub(crate) share_draft_mode: ShareAccessMode,
     pub(crate) chat_input: &'a Entity<InputState>,
     pub(crate) group_name_input: &'a Entity<InputState>,
     pub(crate) scroll_handle: &'a ScrollHandle,
@@ -67,12 +73,15 @@ pub(crate) fn render_chat_tab(
                 .child(render_message_list(
                     conv,
                     props.messages,
+                    props.file_shares,
                     props.scroll_handle,
                     cx,
                 ))
                 .child(render_composer(
                     conv,
                     props.chat_input,
+                    props.share_drawer_open,
+                    props.share_draft_mode,
                     props.status_hint,
                     cx,
                 ));
@@ -398,6 +407,7 @@ fn render_conversation_banner(conv: &Conversation, snapshot: &DeviceSnapshot) ->
 fn render_message_list(
     conv: &Conversation,
     messages: &[ChatMessage],
+    file_shares: &[FileShare],
     scroll_handle: &ScrollHandle,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
@@ -429,13 +439,13 @@ fn render_message_list(
                     div()
                         .text_size(px(12.0))
                         .text_color(gpui::rgb(INK_SUBTLE))
-                        .child("支持发送文字、图片和任意大小的 P2P 文件副本（256 KiB 分块 + SHA-256 校验）"),
+                        .child("支持文字、图片、P2P 文件副本，以及免下载 HTTP/WebDAV 网络共享"),
                 ),
         );
     } else {
         let is_group = conv.kind == ConversationKind::Group;
         for msg in messages {
-            scroller = scroller.child(render_message_bubble(msg, is_group, cx));
+            scroller = scroller.child(render_message_bubble(msg, file_shares, is_group, cx));
         }
     }
 
@@ -444,6 +454,7 @@ fn render_message_list(
 
 fn render_message_bubble(
     msg: &ChatMessage,
+    file_shares: &[FileShare],
     show_sender_name: bool,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
@@ -486,6 +497,13 @@ fn render_message_bubble(
             .into_any_element(),
         MessageKind::Image => render_image_bubble(msg, outgoing, cx),
         MessageKind::FileCopy => render_file_card(msg, outgoing, cx),
+        MessageKind::FileShare => {
+            let share = msg
+                .share_id
+                .as_deref()
+                .and_then(|sid| file_shares.iter().find(|s| s.id == sid));
+            render_share_card(msg, share, outgoing, cx)
+        }
     };
 
     column = column.child(bubble);
@@ -718,9 +736,253 @@ fn render_file_card(
     card.into_any_element()
 }
 
+fn render_share_card(
+    msg: &ChatMessage,
+    share: Option<&FileShare>,
+    outgoing: bool,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
+    let name = share
+        .map(|s| s.display_name.clone())
+        .or_else(|| msg.file_name.clone())
+        .unwrap_or_else(|| msg.body.clone());
+    let is_dir = share.is_some_and(|s| s.is_dir);
+    let active = share.is_some_and(FileShare::is_active);
+    let access_mode = share.map(|s| s.access_mode).unwrap_or_default();
+    let size_text = if is_dir {
+        "文件夹".to_string()
+    } else {
+        let bytes = share
+            .map(|s| s.size_bytes)
+            .or_else(|| msg.file_size.map(|v| v.max(0) as u64))
+            .unwrap_or(0);
+        format_byte_size(bytes)
+    };
+
+    let (badge_text, badge_bg, badge_fg): (&str, gpui::Hsla, gpui::Hsla) = if !active {
+        (
+            "已停止共享",
+            gpui::black().opacity(0.06),
+            gpui::Hsla::from(gpui::rgb(INK_SUBTLE)),
+        )
+    } else if access_mode.is_read_write() {
+        (
+            "可读写",
+            gpui::Hsla::from(gpui::rgb(WARN_AMBER)).opacity(0.14),
+            gpui::Hsla::from(gpui::rgb(WARN_AMBER)),
+        )
+    } else {
+        (
+            "只读",
+            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.12),
+            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)),
+        )
+    };
+
+    let mut card = v_flex()
+        .w(px(268.0))
+        .p_2p5()
+        .gap_2()
+        .rounded(px(11.0))
+        .border_1()
+        .border_color(if !active {
+            gpui::black().opacity(0.07)
+        } else if outgoing {
+            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.26)
+        } else {
+            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.24)
+        })
+        .bg(if !active {
+            gpui::Hsla::from(gpui::rgb(0xF6F6F8))
+        } else if outgoing {
+            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.06)
+        } else {
+            gpui::Hsla::from(gpui::rgb(0xF8FBF9))
+        });
+
+    card = card.child(
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.0))
+                    .rounded(px(7.0))
+                    .bg(if active {
+                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.12)
+                    } else {
+                        gpui::black().opacity(0.05)
+                    })
+                    .text_color(if active {
+                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                    } else {
+                        gpui::Hsla::from(gpui::rgb(INK_SUBTLE))
+                    })
+                    .child(Icon::new(IconName::FolderSync).small()),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if active {
+                                gpui::rgb(INK_PRIMARY)
+                            } else {
+                                gpui::rgb(INK_MUTED)
+                            })
+                            .child(SharedString::from(name)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(gpui::rgb(INK_MUTED))
+                            .child(SharedString::from(format!(
+                                "{size_text} · HTTP/WebDAV 免下载"
+                            ))),
+                    ),
+            )
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(5.0))
+                    .bg(badge_bg)
+                    .text_size(px(10.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(badge_fg)
+                    .child(badge_text),
+            ),
+    );
+
+    if let Some(share) = share
+        && active
+    {
+        let mut actions = h_flex().gap_1p5().justify_end().flex_wrap();
+        if share.is_local {
+            let toggle_id = share.id.clone();
+            let toggle_label = if access_mode.is_read_write() {
+                "切为只读"
+            } else {
+                "允许读写"
+            };
+            let revoke_id = share.id.clone();
+            if let Some(root) = share.root_path.as_deref() {
+                let reveal_path = PathBuf::from(root);
+                actions = actions.child(share_action_chip(
+                    format!("chat-share-reveal-{}", msg.id),
+                    "定位",
+                    false,
+                    cx.listener(move |_, _, _, _| {
+                        reveal_local_file(&reveal_path);
+                    }),
+                ));
+            }
+            actions = actions.child(share_action_chip(
+                format!("chat-share-mode-{}", msg.id),
+                toggle_label,
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_file_share_access_mode(toggle_id.clone(), cx);
+                }),
+            ));
+            actions = actions.child(share_action_chip(
+                format!("chat-share-revoke-{}", msg.id),
+                "停止共享",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.revoke_file_share(revoke_id.clone(), cx);
+                }),
+            ));
+        } else if let Some(url) = share.primary_url() {
+            let open_url = url.to_string();
+            let copy_url = url.to_string();
+            if share.is_dir {
+                let mount_url = url.to_string();
+                actions = actions
+                    .child(share_action_chip(
+                        format!("chat-share-mount-{}", msg.id),
+                        "原生挂载",
+                        true,
+                        cx.listener(move |_, _, _, _| {
+                            mount_webdav_url(&mount_url);
+                        }),
+                    ))
+                    .child(share_action_chip(
+                        format!("chat-share-browse-{}", msg.id),
+                        "浏览器",
+                        false,
+                        cx.listener(move |_, _, _, _| {
+                            open_remote_url(&open_url);
+                        }),
+                    ));
+            } else {
+                actions = actions.child(share_action_chip(
+                    format!("chat-share-open-{}", msg.id),
+                    "直接打开",
+                    true,
+                    cx.listener(move |_, _, _, _| {
+                        open_remote_url(&open_url);
+                    }),
+                ));
+            }
+            actions = actions.child(share_action_chip(
+                format!("chat-share-copy-{}", msg.id),
+                "复制链接",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.copy_share_url(copy_url.clone(), cx);
+                }),
+            ));
+        }
+        card = card.child(actions);
+    }
+
+    card.into_any_element()
+}
+
+fn share_action_chip(
+    id: String,
+    label: &'static str,
+    primary: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let mut chip = div()
+        .id(SharedString::from(id))
+        .px_2()
+        .py_0p5()
+        .rounded(px(5.0))
+        .text_size(px(11.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .cursor_pointer()
+        .child(label)
+        .on_click(on_click);
+
+    chip = if primary {
+        chip.bg(gpui::rgb(ACCENT_BLUE))
+            .text_color(gpui::white())
+            .hover(|s| s.bg(gpui::rgb(ACCENT_BLUE).opacity(0.88)))
+    } else {
+        chip.bg(gpui::white())
+            .border_1()
+            .border_color(gpui::black().opacity(0.10))
+            .text_color(gpui::rgb(INK_PRIMARY))
+            .hover(|s| s.bg(gpui::black().opacity(0.04)))
+    };
+    chip.into_any_element()
+}
+
 fn render_composer(
     _conv: &Conversation,
     chat_input: &Entity<InputState>,
+    share_drawer_open: bool,
+    share_draft_mode: ShareAccessMode,
     status_hint: Option<&str>,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
@@ -729,6 +991,131 @@ fn render_composer(
         .bg(gpui::rgb(0xFBFBFD))
         .border_t_1()
         .border_color(gpui::black().opacity(0.06));
+
+    if share_drawer_open {
+        let is_rw = share_draft_mode.is_read_write();
+        wrap = wrap.child(
+            v_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_1p5()
+                .bg(gpui::rgb(HEADER_STRIP_BG))
+                .border_b_1()
+                .border_color(gpui::black().opacity(0.06))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(gpui::rgb(INK_MUTED))
+                                        .child("网络共享权限："),
+                                )
+                                .child(
+                                    div()
+                                        .id("share-mode-ro")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .bg(if !is_rw {
+                                            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.14)
+                                        } else {
+                                            gpui::white()
+                                        })
+                                        .text_color(if !is_rw {
+                                            gpui::rgb(ONLINE_GREEN)
+                                        } else {
+                                            gpui::rgb(INK_MUTED)
+                                        })
+                                        .border_1()
+                                        .border_color(if !is_rw {
+                                            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.32)
+                                        } else {
+                                            gpui::black().opacity(0.08)
+                                        })
+                                        .child("只读（推荐）")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_share_draft_mode(
+                                                ShareAccessMode::ReadOnly,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("share-mode-rw")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .bg(if is_rw {
+                                            gpui::Hsla::from(gpui::rgb(WARN_AMBER)).opacity(0.16)
+                                        } else {
+                                            gpui::white()
+                                        })
+                                        .text_color(if is_rw {
+                                            gpui::rgb(WARN_AMBER)
+                                        } else {
+                                            gpui::rgb(INK_MUTED)
+                                        })
+                                        .border_1()
+                                        .border_color(if is_rw {
+                                            gpui::Hsla::from(gpui::rgb(WARN_AMBER)).opacity(0.35)
+                                        } else {
+                                            gpui::black().opacity(0.08)
+                                        })
+                                        .child("可读写")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_share_draft_mode(
+                                                ShareAccessMode::ReadWrite,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(share_action_chip(
+                                    "share-pick-file-btn".to_string(),
+                                    "共享文件",
+                                    true,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.pick_and_share_path(false, window, cx);
+                                    }),
+                                ))
+                                .child(share_action_chip(
+                                    "share-pick-dir-btn".to_string(),
+                                    "共享文件夹",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.pick_and_share_path(true, window, cx);
+                                    }),
+                                )),
+                        ),
+                )
+                .children(is_rw.then(|| {
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(gpui::rgb(WARN_AMBER))
+                        .child("提示：可读写模式允许对端通过 WebDAV 直接修改或删除共享目录内文件，可随时一键停止共享。")
+                })),
+        );
+    }
 
     if let Some(hint) = status_hint
         && !hint.is_empty()
@@ -749,7 +1136,7 @@ fn render_composer(
             .w_full()
             .px_3()
             .py_2()
-            .gap_2()
+            .gap_1p5()
             .items_center()
             .child(
                 div()
@@ -775,6 +1162,46 @@ fn render_composer(
                     .child(Icon::new(IconName::FolderOpen).small())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.pick_and_send_chat_files(window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("chat-share-network-btn")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(30.0))
+                    .rounded(px(7.0))
+                    .bg(if share_drawer_open {
+                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.14)
+                    } else {
+                        gpui::white()
+                    })
+                    .border_1()
+                    .border_color(if share_drawer_open {
+                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.35)
+                    } else {
+                        gpui::black().opacity(0.10)
+                    })
+                    .text_color(if share_drawer_open {
+                        gpui::rgb(ACCENT_BLUE)
+                    } else {
+                        gpui::rgb(INK_MUTED)
+                    })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(gpui::black().opacity(0.04))
+                            .text_color(gpui::rgb(INK_PRIMARY))
+                    })
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            "网络共享（HTTP Range / WebDAV 免下载）",
+                        )
+                        .build(window, cx)
+                    })
+                    .child(Icon::new(IconName::FolderSync).small())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_share_drawer(cx);
                     })),
             )
             .child(
@@ -980,7 +1407,7 @@ fn open_local_file(path: &Path) {
     }
 }
 
-fn reveal_local_file(path: &Path) {
+pub(crate) fn reveal_local_file(path: &Path) {
     #[cfg(target_os = "macos")]
     {
         let _ = std::process::Command::new("open")
@@ -993,6 +1420,53 @@ fn reveal_local_file(path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
         }
+    }
+}
+
+/// Opens a shared HTTP URL in the OS default browser / media player (zero download).
+pub(crate) fn open_remote_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// Triggers native OS WebDAV mounting (Finder `mount volume` on macOS, GVFS `gio mount` on Linux).
+pub(crate) fn mount_webdav_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("mount volume \"{escaped}\"");
+        let _ = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dav_url = http_to_dav_url(url);
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("gio mount \"$1\" && xdg-open \"$1\"")
+            .arg("_")
+            .arg(dav_url)
+            .spawn();
+    }
+}
+
+/// Converts an `http://` or `https://` WebDAV URL to `dav://` or `davs://` for Linux GVFS.
+#[allow(dead_code)]
+pub(crate) fn http_to_dav_url(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://") {
+        format!("davs://{rest}")
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        format!("dav://{rest}")
+    } else {
+        url.to_string()
     }
 }
 
@@ -1016,5 +1490,17 @@ mod tests {
         assert_eq!(delivery_label("pending"), "待连接");
         assert_eq!(transfer_status_text("receiving", 0.642), "接收中 64%");
         assert_eq!(transfer_status_text("completed", 1.0), "已完成");
+    }
+
+    #[test]
+    fn converts_http_urls_to_dav_scheme_for_gvfs() {
+        assert_eq!(
+            http_to_dav_url("http://192.168.3.101:39001/s/id/tok/"),
+            "dav://192.168.3.101:39001/s/id/tok/"
+        );
+        assert_eq!(
+            http_to_dav_url("https://host/s/id/tok/"),
+            "davs://host/s/id/tok/"
+        );
     }
 }

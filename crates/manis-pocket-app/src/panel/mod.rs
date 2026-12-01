@@ -105,13 +105,21 @@ pub(crate) struct HistoryPanel {
     active_conversation_id: Option<String>,
     /// Chronological messages for `active_conversation_id`.
     chat_messages: Vec<manis_pocket_core::chat::ChatMessage>,
+    /// Local and remote HTTP/WebDAV network file shares (Phase 3).
+    file_shares: Vec<manis_pocket_core::chat::FileShare>,
     /// Whether the inline `+ 拉群` drawer is currently expanded.
     creating_group: bool,
     /// Remote peer IDs toggled into the group draft.
     group_draft_members: Vec<String>,
+    /// Whether the inline network-share permission bar above the composer is expanded.
+    share_drawer_open: bool,
+    /// Access permission selected for the next outgoing network share (defaults to ReadOnly).
+    share_draft_mode: manis_pocket_core::chat::ShareAccessMode,
     /// Scroll handle for the `对话` message timeline.
     chat_scroll_handle: gpui::ScrollHandle,
-    /// Brief feedback banner above the composer (e.g. file send error).
+    /// Scroll handle for the `共享` tab center.
+    shares_scroll_handle: gpui::ScrollHandle,
+    /// Brief feedback banner above the composer (e.g. file send error or link copied).
     chat_status_hint: Option<String>,
     /// Temporarily disables popup auto-dismiss while a native file picker is open.
     suppress_popup_blur: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -272,6 +280,7 @@ impl HistoryPanel {
             .as_deref()
             .and_then(|id| history.list_chat_messages(id, 200).ok())
             .unwrap_or_default();
+        let file_shares = history.list_file_shares().unwrap_or_default();
 
         Self {
             history,
@@ -315,9 +324,13 @@ impl HistoryPanel {
             conversations,
             active_conversation_id,
             chat_messages,
+            file_shares,
             creating_group: false,
             group_draft_members: Vec::new(),
+            share_drawer_open: false,
+            share_draft_mode: manis_pocket_core::chat::ShareAccessMode::ReadOnly,
             chat_scroll_handle: gpui::ScrollHandle::new(),
+            shares_scroll_handle: gpui::ScrollHandle::new(),
             chat_status_hint: None,
             suppress_popup_blur,
         }
@@ -348,6 +361,8 @@ impl HistoryPanel {
                 window.focus(&focus_handle, cx);
                 self.chat_scroll_handle.scroll_to_bottom();
             }
+        } else if tab == PanelTab::Shares {
+            self.file_shares = self.history.list_file_shares().unwrap_or_default();
         }
         cx.notify();
     }
@@ -579,8 +594,145 @@ impl HistoryPanel {
         .detach();
     }
 
+    /// Toggles the inline network-share permission bar above the chat composer.
+    pub(crate) fn toggle_share_drawer(&mut self, cx: &mut Context<Self>) {
+        self.share_drawer_open = !self.share_drawer_open;
+        cx.notify();
+    }
+
+    /// Selects Read-Only or Read-Write for the next outgoing network share.
+    pub(crate) fn set_share_draft_mode(
+        &mut self,
+        mode: manis_pocket_core::chat::ShareAccessMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.share_draft_mode = mode;
+        cx.notify();
+    }
+
+    /// Opens the OS file or folder picker and shares the chosen path over the embedded
+    /// HTTP Range + WebDAV server (zero file-copy transfer) into the active conversation.
+    pub(crate) fn pick_and_share_path(
+        &mut self,
+        is_dir: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conv_id) = self.active_conversation_id.clone() else {
+            return;
+        };
+        let sender = self.settings.sync_device_name.clone();
+        let mode = self.share_draft_mode;
+        let history = self.history.clone();
+        let blur_guard = self.suppress_popup_blur.clone();
+        blur_guard.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: !is_dir,
+            directories: is_dir,
+            multiple: false,
+            prompt: Some(if is_dir {
+                "选择要通过 WebDAV 共享的文件夹".into()
+            } else {
+                "选择要通过网络直连共享的文件".into()
+            }),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await.ok().and_then(|res| res.ok()).flatten();
+            blur_guard.store(false, std::sync::atomic::Ordering::Relaxed);
+            let Some(paths) = picked else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let result = history.share_path_in_conversation(&conv_id, &sender, &path, mode, None);
+            let _ = this.update(cx, |panel, cx| {
+                match result {
+                    Ok((share, _)) => {
+                        panel.share_drawer_open = false;
+                        panel.chat_status_hint = Some(format!(
+                            "已发起网络共享：{}（{}）",
+                            share.display_name,
+                            if share.access_mode.is_read_write() {
+                                "可读写"
+                            } else {
+                                "只读"
+                            }
+                        ));
+                    }
+                    Err(err) => {
+                        panel.chat_status_hint = Some(format!("发起共享失败：{err:?}"));
+                    }
+                }
+                panel.reload_chat(true);
+                panel.chat_scroll_handle.scroll_to_bottom();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Immediately revokes a network share locally (410 Gone) and notifies peers.
+    pub(crate) fn revoke_file_share(&mut self, share_id: String, cx: &mut Context<Self>) {
+        if let Err(err) = self.history.revoke_file_share(&share_id) {
+            self.chat_status_hint = Some(format!("停止共享失败：{err:?}"));
+        } else {
+            self.chat_status_hint = Some("已停止网络共享（链接已立即失效）".to_string());
+        }
+        self.reload_chat(self.active_tab == PanelTab::Chat);
+        cx.notify();
+    }
+
+    /// Toggles a local network share between Read-Only and Read-Write immediately.
+    pub(crate) fn toggle_file_share_access_mode(
+        &mut self,
+        share_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let next_mode = self
+            .file_shares
+            .iter()
+            .find(|s| s.id == share_id)
+            .map(|s| {
+                if s.access_mode.is_read_write() {
+                    manis_pocket_core::chat::ShareAccessMode::ReadOnly
+                } else {
+                    manis_pocket_core::chat::ShareAccessMode::ReadWrite
+                }
+            })
+            .unwrap_or(manis_pocket_core::chat::ShareAccessMode::ReadOnly);
+
+        if let Err(err) = self
+            .history
+            .set_file_share_access_mode(&share_id, next_mode)
+        {
+            self.chat_status_hint = Some(format!("切换权限失败：{err:?}"));
+        } else {
+            self.chat_status_hint = Some(format!(
+                "已切换为{}",
+                if next_mode.is_read_write() {
+                    "可读写模式"
+                } else {
+                    "只读模式"
+                }
+            ));
+        }
+        self.reload_chat(self.active_tab == PanelTab::Chat);
+        cx.notify();
+    }
+
+    /// Copies a share's HTTP/WebDAV URL to the system clipboard for browser, VLC, or Finder use.
+    pub(crate) fn copy_share_url(&mut self, url: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+        self.chat_status_hint = Some("已复制网络共享链接到剪贴板".to_string());
+        cx.notify();
+    }
+
     fn reload_chat(&mut self, mark_active_read: bool) {
         self.conversations = self.history.list_conversations().unwrap_or_default();
+        self.file_shares = self.history.list_file_shares().unwrap_or_default();
         if let Some(active) = &self.active_conversation_id {
             if !self.conversations.iter().any(|c| &c.id == active) {
                 self.active_conversation_id = self.conversations.first().map(|c| c.id.clone());
@@ -602,6 +754,10 @@ impl HistoryPanel {
         } else {
             self.chat_messages.clear();
         }
+    }
+
+    fn active_shares_count(&self) -> usize {
+        self.file_shares.iter().filter(|s| s.is_active()).count()
     }
 
     fn total_chat_unread(&self) -> i64 {
@@ -1625,8 +1781,11 @@ impl Render for HistoryPanel {
                     conversations: &self.conversations,
                     active_conversation_id: self.active_conversation_id.as_deref(),
                     messages: &self.chat_messages,
+                    file_shares: &self.file_shares,
                     creating_group: self.creating_group,
                     group_draft_members: &self.group_draft_members,
+                    share_drawer_open: self.share_drawer_open,
+                    share_draft_mode: self.share_draft_mode,
                     chat_input: &self.chat_input,
                     group_name_input: &self.group_name_input,
                     scroll_handle: &self.chat_scroll_handle,
@@ -1634,7 +1793,14 @@ impl Render for HistoryPanel {
                 },
                 cx,
             ),
-            PanelTab::Shares => tabs::render_shares_tab(&self.device_snapshot, &self.settings),
+            PanelTab::Shares => tabs::render_shares_tab(
+                &self.device_snapshot,
+                &self.settings,
+                &self.file_shares,
+                self.history.sync_share_port(),
+                &self.shares_scroll_handle,
+                cx,
+            ),
             PanelTab::Devices => {
                 tabs::render_devices_tab(&self.device_snapshot, &self.settings, cx)
             }
@@ -1669,6 +1835,7 @@ impl Render for HistoryPanel {
                         self.active_tab,
                         count,
                         self.total_chat_unread(),
+                        self.active_shares_count(),
                         self.device_snapshot.badge_count(),
                         self.device_snapshot.pending.len(),
                         cx,

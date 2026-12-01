@@ -75,7 +75,7 @@ fn storage_path() -> String {
     let base = dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     // Same directory and file the SwiftUI build uses on macOS, so the existing
     // history is picked up unchanged.
-    let directory = if cfg!(target_os = "macos") {
+    let directory = if cfg!(any(target_os = "macos", target_os = "windows")) {
         base.join("ManisPocket")
     } else {
         base.join("manis-pocket")

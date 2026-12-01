@@ -12,7 +12,8 @@ export ANDROID_NDK_HOME
 
 echo "ANDROID_HOME=$ANDROID_HOME"
 echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
-ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/" | head -5
+PREBUILT_DIR="$(ls -d "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/* 2>/dev/null | head -1)"
+ls "$PREBUILT_DIR/bin/" | head -5
 
 if [[ "$MODE" == "all" ]]; then
   TARGETS=(arm64-v8a armeabi-v7a x86_64 x86)
@@ -47,6 +48,10 @@ find android/app/src/main/java -name "*.kt" -o -name "*.java" | sort
 echo "==> Fixing UniFFI generated code"
 # CoreError subclasses have 'val `message`' that shadows Throwable.message.
 # Remove 'val' from constructor param so 'override val message' getter works alone.
-sed -i 's/val `message`: kotlin\.String/`message`: kotlin.String/g' \
-  android/app/src/main/java/com/kaigedong/manispocket/manis_pocket_core.kt
+python3 - <<'PY'
+from pathlib import Path
+p = Path("android/app/src/main/java/com/kaigedong/manispocket/manis_pocket_core.kt")
+text = p.read_text(encoding="utf-8")
+p.write_text(text.replace("val `message`: kotlin.String", "`message`: kotlin.String"), encoding="utf-8")
+PY
 echo "✅ Android Rust build complete"

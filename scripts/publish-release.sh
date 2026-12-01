@@ -24,10 +24,14 @@ else
 fi
 
 ASSETS=(ManisPocket.app.zip app-debug.apk "release-feed/$FEED_NAME")
-# The Linux tarball rides along when the build produced one.
+# The Linux tarball and Windows zip ride along when the build produced them.
 LINUX_ASSET=ManisPocket-linux-x86_64.tar.gz
 if [ -s "$LINUX_ASSET" ]; then
   ASSETS+=("$LINUX_ASSET")
+fi
+WINDOWS_ASSET=ManisPocket-windows-x86_64.zip
+if [ -s "$WINDOWS_ASSET" ]; then
+  ASSETS+=("$WINDOWS_ASSET")
 fi
 for asset in "${ASSETS[@]}"; do
   test -s "$asset"

@@ -11,6 +11,7 @@
 
 use futures::channel::mpsc::UnboundedSender;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 
@@ -41,11 +42,33 @@ pub fn socket_path(database: &str) -> PathBuf {
 
 /// Sends one command to the running instance. Returns false when nothing is
 /// listening, which means the caller should start normally.
+#[cfg(unix)]
 pub fn send(database: &str, line: &str) -> bool {
     let Ok(mut stream) = UnixStream::connect(socket_path(database)) else {
         return false;
     };
     stream.write_all(format!("{line}\n").as_bytes()).is_ok()
+}
+
+/// Sends one command to the running instance over loopback TCP on Windows.
+#[cfg(windows)]
+pub fn send(database: &str, line: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(socket_path(database)) else {
+        return false;
+    };
+    let mut parts = raw.split_whitespace();
+    let (Some(port_str), Some(token)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    stream
+        .write_all(format!("{token} {line}\n").as_bytes())
+        .is_ok()
 }
 
 /// Asks the running instance to toggle the panel.
@@ -55,6 +78,7 @@ pub fn send_toggle(database: &str) -> bool {
 
 /// Starts listening. Returns false when another instance already owns the
 /// socket, in which case this process should have asked it to toggle instead.
+#[cfg(unix)]
 pub fn listen(database: &str, tx: UnboundedSender<IpcCommand>) -> bool {
     let path = socket_path(database);
     let listener = match UnixListener::bind(&path) {
@@ -73,7 +97,6 @@ pub fn listen(database: &str, tx: UnboundedSender<IpcCommand>) -> bool {
         }
         Err(_) => return false,
     };
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
@@ -87,6 +110,50 @@ pub fn listen(database: &str, tx: UnboundedSender<IpcCommand>) -> bool {
                 continue;
             }
             let Some(command) = parse(line.trim()) else {
+                continue;
+            };
+            if tx.unbounded_send(command).is_err() {
+                return;
+            }
+        }
+    });
+
+    true
+}
+
+/// Starts listening on authenticated loopback TCP on Windows.
+#[cfg(windows)]
+pub fn listen(database: &str, tx: UnboundedSender<IpcCommand>) -> bool {
+    if send_toggle(database) {
+        return false;
+    }
+    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) else {
+        return false;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return false;
+    };
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let path = socket_path(database);
+    if std::fs::write(&path, format!("{} {token}\n", addr.port())).is_err() {
+        return false;
+    }
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let mut line = String::new();
+            if BufReader::new(stream).read_line(&mut line).is_err() {
+                continue;
+            }
+            let trimmed = line.trim();
+            let Some(rest) = trimmed
+                .strip_prefix(&token)
+                .and_then(|s| s.strip_prefix(' '))
+            else {
+                continue;
+            };
+            let Some(command) = parse(rest.trim()) else {
                 continue;
             };
             if tx.unbounded_send(command).is_err() {

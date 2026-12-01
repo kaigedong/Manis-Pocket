@@ -1405,6 +1405,13 @@ fn open_local_file(path: &Path) {
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn();
+    }
 }
 
 pub(crate) fn reveal_local_file(path: &Path) {
@@ -1421,6 +1428,12 @@ pub(crate) fn reveal_local_file(path: &Path) {
             let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
 }
 
 /// Opens a shared HTTP URL in the OS default browser / media player (zero download).
@@ -1433,9 +1446,15 @@ pub(crate) fn open_remote_url(url: &str) {
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
 }
 
-/// Triggers native OS WebDAV mounting (Finder `mount volume` on macOS, GVFS `gio mount` on Linux).
+/// Triggers native OS WebDAV mounting (Finder `mount volume` on macOS, GVFS `gio mount` on Linux, Explorer on Windows).
 pub(crate) fn mount_webdav_url(url: &str) {
     #[cfg(target_os = "macos")]
     {
@@ -1455,6 +1474,10 @@ pub(crate) fn mount_webdav_url(url: &str) {
             .arg("_")
             .arg(dav_url)
             .spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(url).spawn();
     }
 }
 

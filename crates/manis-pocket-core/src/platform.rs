@@ -61,3 +61,12 @@ pub trait ClipboardObserver: Send + Sync + std::fmt::Debug {
     /// File download completed (or failed).
     fn on_file_download_complete(&self, request_id: String, file_path: String, success: bool);
 }
+
+/// Foreign callback interface for real-time Multi-Device Hub events
+/// (chat messages, group updates, network share updates, and serverless P2P screen offers).
+#[uniffi::export(with_foreign)]
+pub trait HubEventObserver: Send + Sync + std::fmt::Debug {
+    /// Invoked whenever a hub event occurs; `event_json` is a tagged JSON object
+    /// serialized from `crate::chat::ChatSyncEvent`.
+    fn on_hub_event(&self, event_json: String);
+}

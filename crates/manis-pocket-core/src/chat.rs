@@ -273,7 +273,8 @@ pub struct ChatMessage {
 }
 
 /// Real-time chat/transfer notification forwarded from the sync engine to the UI.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatSyncEvent {
     /// A new message arrived or a conversation was created/updated.
     MessageReceived {

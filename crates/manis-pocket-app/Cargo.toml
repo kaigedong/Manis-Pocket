@@ -1,6 +1,6 @@
 [package]
 name = "manis-pocket-app"
-description = "GPUI desktop app for Manis Pocket (macOS + Linux)"
+description = "GPUI desktop app for Manis Pocket (macOS, Linux & Windows)"
 edition.workspace = true
 version = "0.1.0"
 
@@ -36,11 +36,12 @@ ksni = { version = "0.3.7", features = ["blocking"] }
 # downloads.
 resvg = "0.46"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# The pasteboard is AppKit's; Wayland goes through wl-clipboard instead, so this
-# is only needed on macOS.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# Native clipboard & tray on macOS and Windows; Wayland uses wl-clipboard + D-Bus ksni.
 arboard = "3"
 tray-icon = "0.26.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
     "NSWindow",

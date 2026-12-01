@@ -126,13 +126,23 @@ impl CollabCapabilities {
             lan_mouse_bin: find_executable("lan-mouse", &[]),
             rustdesk_bin: find_executable(
                 "rustdesk",
-                &["/Applications/RustDesk.app/Contents/MacOS/RustDesk"],
+                &[
+                    "/Applications/RustDesk.app/Contents/MacOS/RustDesk",
+                    r"C:\Program Files\RustDesk\rustdesk.exe",
+                ],
             ),
             moonlight_bin: find_executable(
                 "moonlight",
-                &["/Applications/Moonlight.app/Contents/MacOS/Moonlight"],
+                &[
+                    "/Applications/Moonlight.app/Contents/MacOS/Moonlight",
+                    r"C:\Program Files\Moonlight Game Streaming\Moonlight.exe",
+                ],
             ),
-            vnc_supported: cfg!(any(target_os = "macos", target_os = "linux")),
+            vnc_supported: cfg!(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "windows"
+            )),
         }
     }
 
@@ -392,6 +402,13 @@ pub(crate) fn launch_screen_share(
                     .spawn()
                     .map_err(|e| format!("打开 VNC 链接失败：{e}"))?;
             }
+            #[cfg(target_os = "windows")]
+            {
+                Command::new("cmd")
+                    .args(["/C", "start", "", &vnc_url])
+                    .spawn()
+                    .map_err(|e| format!("打开 VNC 链接失败：{e}"))?;
+            }
             Ok(format!("已通过 VNC 连接 {clean_host}"))
         }
     }
@@ -403,7 +420,11 @@ pub(crate) fn kvm_install_hint() -> &'static str {
     {
         "可执行 `cargo install lan-mouse` 或从 GitHub Releases 安装"
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        "可执行 `cargo install lan-mouse` 或从 GitHub Releases 下载 Windows 版"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         "可执行 `pacman -S lan-mouse` 或 `cargo install lan-mouse` 安装"
     }
@@ -470,22 +491,31 @@ fn find_executable(name: &str, extra_candidates: &[&str]) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    #[cfg(target_os = "windows")]
+    let bin_name = if name.ends_with(".exe") {
+        name.to_string()
+    } else {
+        format!("{name}.exe")
+    };
+    #[cfg(not(target_os = "windows"))]
+    let bin_name = name.to_string();
+
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let full = dir.join(name);
+            let full = dir.join(&bin_name);
             if full.is_file() {
                 return Some(full);
             }
         }
     }
     for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-        let full = Path::new(dir).join(name);
+        let full = Path::new(dir).join(&bin_name);
         if full.is_file() {
             return Some(full);
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let cargo_bin = Path::new(&home).join(".cargo/bin").join(name);
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let cargo_bin = Path::new(&home).join(".cargo").join("bin").join(&bin_name);
         if cargo_bin.is_file() {
             return Some(cargo_bin);
         }

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -243,15 +244,22 @@ pub fn save_register(
     let bytes = serde_json::to_vec(&stored)?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let write_result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&temporary)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
         fs::rename(&temporary, path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
     })();
     if write_result.is_err() {
         let _ = fs::remove_file(&temporary);

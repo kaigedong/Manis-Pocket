@@ -6,6 +6,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.ScreenShare
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.*
@@ -26,8 +29,15 @@ import com.kaigedong.manispocket.LogManager
 fun HistoryListScreen(viewModel: HistoryViewModel = viewModel()) {
     val context = LocalContext.current
     val items by viewModel.items.collectAsState()
+    val conversations by viewModel.conversations.collectAsState()
+    val pairedPeers by viewModel.pairedPeers.collectAsState()
+    val activeScreenSession by viewModel.activeScreenSession.collectAsState()
+
     var searchQuery by remember { mutableStateOf("") }
     var selectedTab by remember { mutableIntStateOf(0) }
+
+    val totalUnread = remember(conversations) { conversations.sumOf { it.unreadCount } }
+    val onlineCount = remember(pairedPeers) { pairedPeers.count { it.isOnline } }
 
     LaunchedEffect(Unit) {
         LogManager.i("ManisPocket", "App started, initializing...")
@@ -41,6 +51,13 @@ fun HistoryListScreen(viewModel: HistoryViewModel = viewModel()) {
                 LogManager.d("Clipboard", "New clip: ${item.title.take(80)}")
                 viewModel.addItem(item)
             },
+        )
+    }
+
+    activeScreenSession?.let { session ->
+        ScreenViewerDialog(
+            session = session,
+            onDisconnect = { viewModel.stopScreenShare() },
         )
     }
 
@@ -59,16 +76,48 @@ fun HistoryListScreen(viewModel: HistoryViewModel = viewModel()) {
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
-                    icon = { Icon(Icons.Filled.ContentPaste, "History") },
-                    label = { Text("History") },
+                    icon = { Icon(Icons.Filled.ContentPaste, "剪贴板") },
+                    label = { Text("剪贴板") },
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                 )
                 NavigationBarItem(
-                    icon = { Icon(Icons.Filled.Sync, "Sync") },
-                    label = { Text("Sync") },
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (totalUnread > 0) {
+                                    Badge { Text(totalUnread.toString()) }
+                                }
+                            },
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Chat, "对话")
+                        }
+                    },
+                    label = { Text("对话") },
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
+                )
+                NavigationBarItem(
+                    icon = { Icon(Icons.AutoMirrored.Filled.ScreenShare, "共享") },
+                    label = { Text("共享") },
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                )
+                NavigationBarItem(
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (onlineCount > 0) {
+                                    Badge { Text(onlineCount.toString()) }
+                                }
+                            },
+                        ) {
+                            Icon(Icons.Filled.Devices, "设备")
+                        }
+                    },
+                    label = { Text("设备") },
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
                 )
             }
         },
@@ -103,8 +152,19 @@ fun HistoryListScreen(viewModel: HistoryViewModel = viewModel()) {
                     modifier = Modifier.padding(padding),
                 )
             1 ->
+                ChatScreen(
+                    viewModel = viewModel,
+                    modifier = Modifier.padding(padding),
+                )
+            2 ->
+                SharesScreen(
+                    viewModel = viewModel,
+                    modifier = Modifier.padding(padding),
+                )
+            3 ->
                 SyncSettingsScreen(
                     viewModel = viewModel,
+                    onOpenChatTab = { selectedTab = 1 },
                     modifier = Modifier.padding(padding),
                 )
         }
@@ -219,7 +279,7 @@ fun HistoryItemRow(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (isFile) {
                     Icon(
-                        Icons.Filled.InsertDriveFile,
+                        Icons.AutoMirrored.Filled.InsertDriveFile,
                         contentDescription = "File",
                         modifier = Modifier.size(14.dp),
                         tint = MaterialTheme.colorScheme.primary,

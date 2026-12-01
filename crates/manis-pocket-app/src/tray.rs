@@ -43,7 +43,11 @@ pub fn set_icon(variant: &str) -> bool {
     {
         macos::set_icon(variant)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_icon(variant)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = variant;
         false
@@ -61,10 +65,125 @@ pub fn install(tx: UnboundedSender<TrayCommand>, menu_icon: &str) -> bool {
         linux::install(tx, menu_icon)
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::install(tx, menu_icon)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = tx;
+        let _ = menu_icon;
         false
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use super::*;
+    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tray_icon::{Icon, TrayIconBuilder};
+
+    thread_local! {
+        static STATUS_ICON: std::cell::RefCell<Option<tray_icon::TrayIcon>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub fn install(tx: UnboundedSender<TrayCommand>, menu_icon: &str) -> bool {
+        let menu = Menu::new();
+        let open_item = MenuItem::new("打开 Manis Pocket", true, None);
+        let settings_item = MenuItem::new("设置…", true, None);
+        let updates_item = MenuItem::new("检查更新…", true, None);
+        let quit_item = MenuItem::new("退出 Manis Pocket", true, None);
+        if menu.append(&open_item).is_err()
+            || menu.append(&settings_item).is_err()
+            || menu.append(&updates_item).is_err()
+            || menu.append(&PredefinedMenuItem::separator()).is_err()
+            || menu.append(&quit_item).is_err()
+        {
+            return false;
+        }
+
+        let Some(icon) = load_icon(menu_icon) else {
+            return false;
+        };
+
+        let Ok(tray) = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip("Manis Pocket")
+            .with_icon(icon)
+            .build()
+        else {
+            return false;
+        };
+
+        STATUS_ICON.with(|slot| *slot.borrow_mut() = Some(tray));
+
+        let click_tx = tx.clone();
+        std::thread::spawn(move || {
+            use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+            while let Ok(event) = TrayIconEvent::receiver().recv() {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+                    && click_tx.unbounded_send(TrayCommand::Toggle(None)).is_err()
+                {
+                    return;
+                }
+            }
+        });
+
+        let open_id = open_item.id().clone();
+        let settings_id = settings_item.id().clone();
+        let updates_id = updates_item.id().clone();
+        let quit_id = quit_item.id().clone();
+        std::thread::spawn(move || {
+            use tray_icon::menu::MenuEvent;
+            while let Ok(event) = MenuEvent::receiver().recv() {
+                let command = if event.id == open_id {
+                    TrayCommand::Open
+                } else if event.id == settings_id {
+                    TrayCommand::Settings
+                } else if event.id == updates_id {
+                    TrayCommand::CheckUpdates
+                } else if event.id == quit_id {
+                    TrayCommand::Quit
+                } else {
+                    continue;
+                };
+                if tx.unbounded_send(command).is_err() {
+                    return;
+                }
+            }
+        });
+
+        true
+    }
+
+    pub fn set_icon(variant: &str) -> bool {
+        let Some(icon) = load_icon(variant) else {
+            return false;
+        };
+        STATUS_ICON.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|tray| tray.set_icon(Some(icon)).is_ok())
+        })
+    }
+
+    fn load_icon(variant: &str) -> Option<Icon> {
+        let bytes: &[u8] = match variant {
+            "clipboard" => include_bytes!("../assets/tray/tray-clipboard.png"),
+            "scissors" => include_bytes!("../assets/tray/tray-scissors.png"),
+            "paperclip" => include_bytes!("../assets/tray/tray-paperclip.png"),
+            _ => include_bytes!("../assets/tray/tray-manispocket.png"),
+        };
+        let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let (width, height) = image.dimensions();
+        Icon::from_rgba(image.into_raw(), width, height).ok()
     }
 }
 

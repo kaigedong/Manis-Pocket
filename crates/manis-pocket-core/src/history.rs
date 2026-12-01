@@ -10,7 +10,7 @@ use crate::chat::{
     TrustTier, dm_conversation_id, sanitize_file_name,
 };
 use crate::model::{ClipboardContent, ClipboardItem, CoreError, SearchMode, SearchResult, SortBy};
-use crate::platform::ClipboardObserver;
+use crate::platform::{ClipboardObserver, HubEventObserver};
 use crate::search::SearchEngine;
 use crate::sort::sort_items;
 use crate::storage::Storage;
@@ -667,6 +667,168 @@ impl HistoryManager {
             }
             Err(e) => log::error!("Failed to lock storage for remove_paired_peer: {}", e),
         }
+    }
+
+    // ── Multi-Device Hub & Bluetooth-style Peer Lifecycle (UniFFI) ──
+
+    /// Registers a foreign observer (Android/iOS) to receive JSON-serialized
+    /// multi-device hub events (chat, shares, serverless screen offers).
+    pub fn set_hub_event_observer(&self, observer: Arc<dyn HubEventObserver>) {
+        self.set_chat_listener(Arc::new(move |event| {
+            if let Ok(json) = serde_json::to_string(&event) {
+                observer.on_hub_event(json);
+            }
+        }));
+    }
+
+    /// Bluetooth-style manual connect: clears manual disconnect pause and probes
+    /// every saved multi-NIC route of `peer_id` sequentially until one succeeds.
+    pub fn sync_connect_peer(&self, peer_id: String) -> Result<(), CoreError> {
+        self.connect_peer(&peer_id)
+    }
+
+    /// Bluetooth-style manual disconnect: closes the P2P session and pauses auto-reconnect.
+    pub fn sync_disconnect_peer(&self, peer_id: String) -> Result<(), CoreError> {
+        self.disconnect_peer(&peer_id)
+    }
+
+    /// Persists and applies whether `peer_id` automatically reconnects on startup/discovery.
+    pub fn sync_set_peer_auto_connect(
+        &self,
+        peer_id: String,
+        enabled: bool,
+    ) -> Result<(), CoreError> {
+        self.set_peer_auto_connect(&peer_id, enabled)
+    }
+
+    /// Sets a paired peer's trust tier (`"self_device"` vs `"friend"`).
+    pub fn sync_set_peer_trust_tier(&self, peer_id: String, tier: String) -> Result<(), CoreError> {
+        self.set_peer_trust_tier(&peer_id, TrustTier::parse(&tier))
+    }
+
+    /// Lists all direct and group conversations as a JSON array.
+    pub fn hub_list_conversations_json(&self) -> Result<String, CoreError> {
+        let convs = self.list_conversations()?;
+        serde_json::to_string(&convs).map_err(|e| CoreError::Storage { msg: e.to_string() })
+    }
+
+    /// Finds or creates a 1:1 DM conversation with `peer_id` and returns it as JSON.
+    pub fn hub_ensure_dm_conversation_json(
+        &self,
+        peer_id: String,
+        display_name: String,
+    ) -> Result<String, CoreError> {
+        let conv = self.ensure_dm_conversation(&peer_id, &display_name)?;
+        serde_json::to_string(&conv).map_err(|e| CoreError::Storage { msg: e.to_string() })
+    }
+
+    /// Creates a multi-device group conversation and returns it as JSON.
+    pub fn hub_create_group_conversation_json(
+        &self,
+        title: String,
+        member_peer_ids: Vec<String>,
+    ) -> Result<String, CoreError> {
+        let conv = self.create_group_conversation(&title, member_peer_ids)?;
+        serde_json::to_string(&conv).map_err(|e| CoreError::Storage { msg: e.to_string() })
+    }
+
+    /// Lists chronological chat messages for `conversation_id` as a JSON array.
+    pub fn hub_list_messages_json(
+        &self,
+        conversation_id: String,
+        limit: u32,
+    ) -> Result<String, CoreError> {
+        let msgs = self.list_chat_messages(&conversation_id, limit as usize)?;
+        serde_json::to_string(&msgs).map_err(|e| CoreError::Storage { msg: e.to_string() })
+    }
+
+    /// Sends a plain-text chat message to `conversation_id` and returns the stored message JSON.
+    pub fn hub_send_chat_text_json(
+        &self,
+        conversation_id: String,
+        sender_name: String,
+        body: String,
+    ) -> Result<String, CoreError> {
+        let msg = self.send_chat_text(&conversation_id, &sender_name, &body)?;
+        serde_json::to_string(&msg).map_err(|e| CoreError::Storage { msg: e.to_string() })
+    }
+
+    /// Streams a local file copy to `conversation_id` and returns the stored message JSON.
+    pub fn hub_send_chat_file_json(
+        &self,
+        conversation_id: String,
+        sender_name: String,
+        file_path: String,
+    ) -> Result<String, CoreError> {
+        let msg = self.send_chat_file(&conversation_id, &sender_name, Path::new(&file_path))?;
+        serde_json::to_string(&msg).map_err(|e| CoreError::Storage { msg: e.to_string() })
+    }
+
+    /// Clears the unread badge for `conversation_id`.
+    pub fn hub_mark_conversation_read(&self, conversation_id: String) -> Result<(), CoreError> {
+        self.mark_conversation_read(&conversation_id)
+    }
+
+    /// Lists all active and historical network file shares as a JSON array.
+    pub fn hub_list_file_shares_json(&self) -> Result<String, CoreError> {
+        let shares = self.list_file_shares()?;
+        serde_json::to_string(&shares).map_err(|e| CoreError::Storage { msg: e.to_string() })
+    }
+
+    /// Shares a local file or directory over HTTP Range + WebDAV (zero download) and posts a card.
+    pub fn hub_share_path_json(
+        &self,
+        conversation_id: String,
+        sender_name: String,
+        local_path: String,
+        read_write: bool,
+    ) -> Result<String, CoreError> {
+        let mode = if read_write {
+            ShareAccessMode::ReadWrite
+        } else {
+            ShareAccessMode::ReadOnly
+        };
+        let (share, _msg) = self.share_path_in_conversation(
+            &conversation_id,
+            &sender_name,
+            Path::new(&local_path),
+            mode,
+            None,
+        )?;
+        serde_json::to_string(&share).map_err(|e| CoreError::Storage { msg: e.to_string() })
+    }
+
+    /// Updates a local network share between ReadOnly and ReadWrite.
+    pub fn hub_set_share_access_mode(
+        &self,
+        share_id: String,
+        read_write: bool,
+    ) -> Result<(), CoreError> {
+        let mode = if read_write {
+            ShareAccessMode::ReadWrite
+        } else {
+            ShareAccessMode::ReadOnly
+        };
+        self.set_file_share_access_mode(&share_id, mode)
+    }
+
+    /// Immediately revokes a local network share (`410 Gone`).
+    pub fn hub_revoke_file_share(&self, share_id: String) -> Result<(), CoreError> {
+        self.revoke_file_share(&share_id)
+    }
+
+    /// Requests a serverless direct P2P screen-sharing session from a paired `SelfDevice`.
+    pub fn hub_request_screen_share(
+        &self,
+        peer_id: String,
+        requester_name: String,
+    ) -> Result<String, CoreError> {
+        self.request_peer_screen_share(&peer_id, &requester_name)
+    }
+
+    /// Stops an active serverless P2P screen-sharing session and notifies `peer_id`.
+    pub fn hub_stop_screen_share(&self, session_id: String, peer_id: Option<String>) {
+        self.stop_screen_share(&session_id, peer_id.as_deref());
     }
 }
 

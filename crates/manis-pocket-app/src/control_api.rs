@@ -7,6 +7,7 @@
 //! `settings.json` store.
 
 use std::io::{BufRead, BufReader, Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -322,7 +323,9 @@ pub(crate) fn socket_path(database: &str) -> PathBuf {
     directory.join("agent.sock")
 }
 
-/// Starts listening on `<data_dir>/agent.sock` (`0o600`) for live Agent CLI / MCP calls.
+/// Starts listening on `<data_dir>/agent.sock` (`0o600` on Unix; authenticated
+/// loopback TCP endpoint file on Windows) for live Agent CLI / MCP calls.
+#[cfg(unix)]
 pub(crate) fn listen(
     database: String,
     history: Arc<HistoryManager>,
@@ -343,6 +346,7 @@ pub(crate) fn listen(
     true
 }
 
+#[cfg(unix)]
 fn bind_private_socket(path: &Path) -> Option<UnixListener> {
     let listener = match UnixListener::bind(path) {
         Ok(listener) => listener,
@@ -355,7 +359,6 @@ fn bind_private_socket(path: &Path) -> Option<UnixListener> {
         }
         Err(_) => return None,
     };
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
@@ -363,6 +366,7 @@ fn bind_private_socket(path: &Path) -> Option<UnixListener> {
     Some(listener)
 }
 
+#[cfg(unix)]
 fn handle_client(
     stream: UnixStream,
     database: &str,
@@ -381,22 +385,7 @@ fn handle_client(
         return;
     }
 
-    let response = match serde_json::from_str::<ControlRequest>(line.trim()) {
-        Ok(request) => {
-            let response =
-                execute_with_manager(history, database, ResponseSource::LiveApp, &request);
-            if response.ok && request.is_mutating() {
-                on_mutate();
-            }
-            response
-        }
-        Err(error) => ControlResponse::err(
-            ResponseSource::LiveApp,
-            "invalid_request",
-            format!("invalid control request: {error}"),
-        ),
-    };
-
+    let response = dispatch_request_line(line.trim(), database, history, on_mutate);
     if let Ok(encoded) = serde_json::to_string(&response) {
         let mut writer = writer_stream;
         let _ = writer.write_all(encoded.as_bytes());
@@ -405,6 +394,7 @@ fn handle_client(
     }
 }
 
+#[cfg(unix)]
 fn send_request(database: &str, request: &ControlRequest) -> Option<ControlResponse> {
     let mut stream = UnixStream::connect(socket_path(database)).ok()?;
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
@@ -418,6 +408,99 @@ fn send_request(database: &str, request: &ControlRequest) -> Option<ControlRespo
     let mut reader = BufReader::new(stream.take(MAX_WIRE_BYTES as u64));
     reader.read_line(&mut line).ok()?;
     serde_json::from_str(line.trim()).ok()
+}
+
+#[cfg(windows)]
+pub(crate) fn listen(
+    database: String,
+    history: Arc<HistoryManager>,
+    on_mutate: Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) else {
+        return false;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return false;
+    };
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let path = socket_path(&database);
+    if std::fs::write(&path, format!("{} {token}\n", addr.port())).is_err() {
+        return false;
+    }
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+            let Ok(mut writer) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(stream.take(MAX_WIRE_BYTES as u64));
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let trimmed = line.trim();
+            let Some(payload) = trimmed
+                .strip_prefix(&token)
+                .and_then(|s| s.strip_prefix(' '))
+            else {
+                continue;
+            };
+            let response = dispatch_request_line(payload.trim(), &database, &history, &on_mutate);
+            if let Ok(encoded) = serde_json::to_string(&response) {
+                let _ = writer.write_all(encoded.as_bytes());
+                let _ = writer.write_all(b"\n");
+                let _ = writer.flush();
+            }
+        }
+    });
+    true
+}
+
+#[cfg(windows)]
+fn send_request(database: &str, request: &ControlRequest) -> Option<ControlResponse> {
+    let raw = std::fs::read_to_string(socket_path(database)).ok()?;
+    let mut parts = raw.split_whitespace();
+    let port: u16 = parts.next()?.parse().ok()?;
+    let token = parts.next()?;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+    let encoded = serde_json::to_string(request).ok()?;
+    stream
+        .write_all(format!("{token} {encoded}\n").as_bytes())
+        .ok()?;
+    stream.flush().ok()?;
+
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream.take(MAX_WIRE_BYTES as u64));
+    reader.read_line(&mut line).ok()?;
+    serde_json::from_str(line.trim()).ok()
+}
+
+fn dispatch_request_line(
+    line: &str,
+    database: &str,
+    history: &HistoryManager,
+    on_mutate: &Arc<dyn Fn() + Send + Sync>,
+) -> ControlResponse {
+    match serde_json::from_str::<ControlRequest>(line) {
+        Ok(request) => {
+            let response =
+                execute_with_manager(history, database, ResponseSource::LiveApp, &request);
+            if response.ok && request.is_mutating() {
+                on_mutate();
+            }
+            response
+        }
+        Err(error) => ControlResponse::err(
+            ResponseSource::LiveApp,
+            "invalid_request",
+            format!("invalid control request: {error}"),
+        ),
+    }
 }
 
 /// Executes a control request against the live desktop app when available,

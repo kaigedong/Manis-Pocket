@@ -34,7 +34,10 @@ pub fn spawn(tx: UnboundedSender<Option<Copy>>) {
     #[cfg(target_os = "linux")]
     linux::spawn(tx);
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    windows::spawn(tx);
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let _ = tx;
 }
 
@@ -253,7 +256,7 @@ pub fn apply_remote(content: &manis_pocket_core::model::ClipboardContent) -> boo
             let value = NSString::from_str(&text);
             return unsafe { pasteboard.setString_forType(&value, NSPasteboardTypeFileURL) };
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             return std::process::Command::new("wl-copy")
                 .args(["--type", "text/uri-list"])
@@ -261,6 +264,17 @@ pub fn apply_remote(content: &manis_pocket_core::model::ClipboardContent) -> boo
                 .status()
                 .map(|status| status.success())
                 .unwrap_or(false);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return arboard::Clipboard::new()
+                .and_then(|mut clipboard| clipboard.set_text(text))
+                .is_ok();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = text;
+            return false;
         }
     }
     if content.content_type == "public.png" {
@@ -313,7 +327,7 @@ pub fn paste_permission() -> bool {
         }
         unsafe { AXIsProcessTrusted() }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         std::process::Command::new("sh")
             .args(["-c", "command -v wtype"])
@@ -321,31 +335,43 @@ pub fn paste_permission() -> bool {
             .map(|output| output.status.success())
             .unwrap_or(false)
     }
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
 }
 
 /// Opens the system pane where the permission is granted.
 pub fn open_paste_permission_settings() -> bool {
     #[cfg(target_os = "macos")]
-    let target = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+    {
+        let target =
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+        std::process::Command::new("open")
+            .arg(target)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
     #[cfg(not(target_os = "macos"))]
-    let target = "accessibility";
-
-    std::process::Command::new("open")
-        .arg(target)
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    {
+        false
+    }
 }
 
 /// Puts plain text on the system clipboard.
 pub fn write_text(text: &str) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         arboard::Clipboard::new()
             .and_then(|mut clipboard| clipboard.set_text(text.to_string()))
             .is_ok()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         use std::io::Write;
         std::process::Command::new("wl-copy")
@@ -362,6 +388,11 @@ pub fn write_text(text: &str) -> bool {
             .map(|status| status.success())
             .unwrap_or(false)
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = text;
+        false
+    }
 }
 
 /// Presses the paste shortcut in whatever app is in front.
@@ -369,30 +400,124 @@ pub fn write_text(text: &str) -> bool {
 /// `pasteByDefault` needs this: the panel closes, focus returns to the previous
 /// application, and the entry that was just copied should land there. macOS goes
 /// through System Events (which needs Accessibility permission, the same one a
-/// real auto-paste implementation requires); Wayland uses `wtype`.
+/// real auto-paste implementation requires); Wayland uses `wtype`; Windows uses
+/// `SendKeys('^v')`.
 pub fn paste_into_frontmost() -> bool {
     #[cfg(target_os = "macos")]
-    let command = (
-        "osascript",
-        vec![
-            "-e".to_string(),
-            "tell application \"System Events\" to keystroke \"v\" using command down".to_string(),
-        ],
-    );
-    #[cfg(not(target_os = "macos"))]
-    let command: (&str, Vec<String>) = (
-        "wtype",
-        ["-M", "ctrl", "v", "-m", "ctrl"]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect(),
-    );
+    {
+        std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"System Events\" to keystroke \"v\" using command down",
+            ])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("wtype")
+            .args(["-M", "ctrl", "v", "-m", "ctrl"])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^v')",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
 
-    std::process::Command::new(command.0)
-        .args(command.1)
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+#[cfg(target_os = "windows")]
+mod windows {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    fn read_windows_copy() -> Option<Copy> {
+        let mut clipboard = arboard::Clipboard::new().ok()?;
+        if let Ok(img) = clipboard.get_image()
+            && img.width > 0
+            && img.height > 0
+            && let Some(buf) = image::RgbaImage::from_raw(
+                img.width as u32,
+                img.height as u32,
+                img.bytes.into_owned(),
+            )
+        {
+            let mut png = Vec::new();
+            let mut cursor = Cursor::new(&mut png);
+            if image::DynamicImage::ImageRgba8(buf)
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .is_ok()
+                && !png.is_empty()
+            {
+                return Some(Copy::Image(png));
+            }
+        }
+        clipboard
+            .get_text()
+            .ok()
+            .filter(|text| !text.is_empty())
+            .map(Copy::Text)
+    }
+
+    fn fingerprint(copy: &Copy) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        match copy {
+            Copy::Text(text) => {
+                hasher.update(b"T");
+                hasher.update(text.as_bytes());
+            }
+            Copy::Image(png) => {
+                hasher.update(b"I");
+                hasher.update(png);
+            }
+            Copy::File(files) => {
+                hasher.update(b"F");
+                hasher.update(files.as_bytes());
+            }
+        }
+        hasher.finalize().into()
+    }
+
+    pub fn spawn(tx: UnboundedSender<Option<Copy>>) {
+        std::thread::spawn(move || {
+            let mut last_hash = read_windows_copy().as_ref().map(fingerprint);
+            loop {
+                std::thread::sleep(Duration::from_millis(350));
+                let current = read_windows_copy();
+                let next_hash = current.as_ref().map(fingerprint);
+                if next_hash != last_hash {
+                    last_hash = next_hash;
+                    if let Some(copy) = current
+                        && tx.unbounded_send(Some(copy)).is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]

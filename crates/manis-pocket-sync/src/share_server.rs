@@ -412,7 +412,43 @@ fn capture_screen_jpeg() -> std::io::Result<Vec<u8>> {
         let _ = std::fs::remove_file(&tmp);
         data
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let tmp = std::env::temp_dir().join(format!("manis-screen-{}.jpg", uuid::Uuid::new_v4()));
+        let escaped_path = tmp.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             Add-Type -AssemblyName System.Drawing; \
+             $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; \
+             $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); \
+             $g = [System.Drawing.Graphics]::FromImage($bmp); \
+             $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); \
+             $bmp.Save('{escaped_path}', [System.Drawing.Imaging.ImageFormat]::Jpeg); \
+             $g.Dispose(); $bmp.Dispose()"
+        );
+        let status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::other("Windows screen capture failed"));
+        }
+        let data = std::fs::read(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        data
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,

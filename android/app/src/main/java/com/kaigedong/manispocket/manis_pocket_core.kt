@@ -307,7 +307,7 @@ internal inline fun<T, reified E: Throwable> uniffiTraitInterfaceCallWithError(
         }
     }
 }
-// Initial value and increment amount for handles.
+// Initial value and increment amount for handles. 
 // These ensure that Kotlin-generated handles always have the lowest bit set
 private const val UNIFFI_HANDLEMAP_INITIAL = 1.toLong()
 private const val UNIFFI_HANDLEMAP_DELTA = 2.toLong()
@@ -317,7 +317,7 @@ private const val UNIFFI_HANDLEMAP_DELTA = 2.toLong()
 // This is used pass an opaque 64-bit handle representing a foreign object to the Rust code.
 internal class UniffiHandleMap<T: Any> {
     private val map = ConcurrentHashMap<Long, T>()
-    // Start
+    // Start 
     private val counter = java.util.concurrent.atomic.AtomicLong(UNIFFI_HANDLEMAP_INITIAL)
 
     val size: Int
@@ -646,6 +646,9 @@ internal interface UniffiCallbackInterfaceClipboardObserverMethod9 : com.sun.jna
 internal interface UniffiCallbackInterfaceClipboardObserverMethod10 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`requestId`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,`success`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
+internal interface UniffiCallbackInterfaceHubEventObserverMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`eventJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 @Structure.FieldOrder("uniffiFree", "uniffiClone", "onItemReceived", "onItemDeleted", "onItemUpdated", "onPeerDiscovered", "onPeerLost", "onPairingRequest", "onPairingComplete", "onListening", "onError", "onFileChunk", "onFileDownloadComplete")
 internal open class UniffiVTableCallbackInterfaceClipboardObserver(
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
@@ -695,6 +698,25 @@ internal open class UniffiVTableCallbackInterfaceClipboardObserver(
     }
 
 }
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "onHubEvent")
+internal open class UniffiVTableCallbackInterfaceHubEventObserver(
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+    @JvmField internal var `onHubEvent`: UniffiCallbackInterfaceHubEventObserverMethod0? = null,
+) : Structure() {
+    class UniffiByValue(
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+        `onHubEvent`: UniffiCallbackInterfaceHubEventObserverMethod0? = null,
+    ): UniffiVTableCallbackInterfaceHubEventObserver(`uniffiFree`,`uniffiClone`,`onHubEvent`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceHubEventObserver) {
+        `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
+        `onHubEvent` = other.`onHubEvent`
+    }
+
+}
 
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
@@ -724,13 +746,45 @@ internal object IntegrityCheckingUniffiLib {
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_clear_unpinned(
     ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_contents(
+    ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_count(
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_delete(
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_get_paired_peers(
     ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_create_group_conversation_json(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_ensure_dm_conversation_json(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_list_conversations_json(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_list_file_shares_json(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_list_messages_json(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_mark_conversation_read(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_request_screen_share(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_revoke_file_share(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_send_chat_file_json(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_send_chat_text_json(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_set_share_access_mode(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_share_path_json(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_hub_stop_screen_share(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_import_json_history(
+    ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_load(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_load_metadata(
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_migrate_from_swiftdata(
     ): Short
@@ -741,6 +795,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_save_paired_peer(
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_search(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_set_hub_event_observer(
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_sort(
     ): Short
@@ -762,6 +818,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_sync_confirm_current_clipboard(
     ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_sync_connect_peer(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_sync_disconnect_peer(
+    ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_sync_observe_local_clipboard(
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_sync_refresh_discovery(
@@ -769,6 +829,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_sync_reject_pairing(
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_sync_request_pairing(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_sync_set_peer_auto_connect(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_sync_set_peer_trust_tier(
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_sync_should_apply_current_clipboard(
     ): Short
@@ -779,6 +843,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_sync_unpair(
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_toggle_pin(
+    ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_historymanager_unpair(
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_historymanager_update_item_text(
     ): Short
@@ -804,132 +870,187 @@ internal object IntegrityCheckingUniffiLib {
     ): Short
     external fun uniffi_manis_pocket_core_checksum_method_clipboardobserver_on_file_download_complete(
     ): Short
+    external fun uniffi_manis_pocket_core_checksum_method_hubeventobserver_on_hub_event(
+    ): Short
     external fun uniffi_manis_pocket_core_checksum_constructor_historymanager_new(
     ): Short
     external fun ffi_manis_pocket_core_uniffi_contract_version(
     ): Int
 
-
+        
 }
 
 internal object UniffiLib {
-
+    
     // The Cleaner for the whole library
     internal val CLEANER: UniffiCleaner by lazy {
         UniffiCleaner.create()
     }
-
+    
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "manis_pocket_core"))
         uniffiCallbackInterfaceClipboardObserver.register(this)
-
+        uniffiCallbackInterfaceHubEventObserver.register(this)
+        
     }
-    external fun uniffi_manis_pocket_core_fn_clone_historymanager(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_manis_pocket_core_fn_clone_historymanager(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
-external fun uniffi_manis_pocket_core_fn_free_historymanager(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_free_historymanager(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_constructor_historymanager_new(`dbPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_constructor_historymanager_new(`dbPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
-external fun uniffi_manis_pocket_core_fn_method_historymanager_add(`ptr`: Long,`item`: RustBuffer.ByValue,`maxSize`: Int,`isUnlimited`: Byte,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_add(`ptr`: Long,`item`: RustBuffer.ByValue,`maxSize`: Int,`isUnlimited`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-external fun uniffi_manis_pocket_core_fn_method_historymanager_clear_all(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_clear_all(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
-external fun uniffi_manis_pocket_core_fn_method_historymanager_clear_unpinned(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_clear_unpinned(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
-external fun uniffi_manis_pocket_core_fn_method_historymanager_count(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
-): Long
-external fun uniffi_manis_pocket_core_fn_method_historymanager_delete(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_get_paired_peers(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_contents(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-external fun uniffi_manis_pocket_core_fn_method_historymanager_load(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
-): RustBuffer.ByValue
-external fun uniffi_manis_pocket_core_fn_method_historymanager_migrate_from_swiftdata(`ptr`: Long,`swiftdataPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_count(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
-external fun uniffi_manis_pocket_core_fn_method_historymanager_remove_paired_peer(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_delete(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_request_file(`ptr`: Long,`peerId`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_save_paired_peer(`ptr`: Long,`peerId`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,`isAdmin`: Byte,uniffi_out_err: UniffiRustCallStatus,
-): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_search(`ptr`: Long,`query`: RustBuffer.ByValue,`items`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_get_paired_peers(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sort(`ptr`: Long,`items`: RustBuffer.ByValue,`sortBy`: RustBuffer.ByValue,`pinToTop`: Byte,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_create_group_conversation_json(`ptr`: Long,`title`: RustBuffer.ByValue,`memberPeerIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-external fun uniffi_manis_pocket_core_fn_method_historymanager_start_sync(`ptr`: Long,`deviceName`: RustBuffer.ByValue,`deviceId`: RustBuffer.ByValue,`observer`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_ensure_dm_conversation_json(`ptr`: Long,`peerId`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_list_conversations_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_list_file_shares_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_list_messages_json(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_mark_conversation_read(`ptr`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_stop_sync(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_request_screen_share(`ptr`: Long,`peerId`: RustBuffer.ByValue,`requesterName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_revoke_file_share(`ptr`: Long,`shareId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_storage_size_bytes(`ptr`: Long,`dbPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_send_chat_file_json(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`senderName`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_send_chat_text_json(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`senderName`: RustBuffer.ByValue,`body`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_set_share_access_mode(`ptr`: Long,`shareId`: RustBuffer.ByValue,`readWrite`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_share_path_json(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`senderName`: RustBuffer.ByValue,`localPath`: RustBuffer.ByValue,`readWrite`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_hub_stop_screen_share(`ptr`: Long,`sessionId`: RustBuffer.ByValue,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_import_json_history(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_accept_pairing(`ptr`: Long,`peerId`: RustBuffer.ByValue,`pin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_load(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_load_metadata(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_migrate_from_swiftdata(`ptr`: Long,`swiftdataPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Long
+external fun uniffi_manis_pocket_core_fn_method_historymanager_remove_paired_peer(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_add_peer_address(`ptr`: Long,`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_request_file(`ptr`: Long,`peerId`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_broadcast_deletion(`ptr`: Long,`itemId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_save_paired_peer(`ptr`: Long,`peerId`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,`isAdmin`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_broadcast_item(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_search(`ptr`: Long,`query`: RustBuffer.ByValue,`items`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_set_hub_event_observer(`ptr`: Long,`observer`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_broadcast_update(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sort(`ptr`: Long,`items`: RustBuffer.ByValue,`sortBy`: RustBuffer.ByValue,`pinToTop`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_manis_pocket_core_fn_method_historymanager_start_sync(`ptr`: Long,`deviceName`: RustBuffer.ByValue,`deviceId`: RustBuffer.ByValue,`observer`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_confirm_current_clipboard(`ptr`: Long,`eventId`: RustBuffer.ByValue,`success`: Byte,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_stop_sync(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_observe_local_clipboard(`ptr`: Long,`content`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_storage_size_bytes(`ptr`: Long,`dbPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Long
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_accept_pairing(`ptr`: Long,`peerId`: RustBuffer.ByValue,`pin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_refresh_discovery(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_add_peer_address(`ptr`: Long,`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_reject_pairing(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_broadcast_deletion(`ptr`: Long,`itemId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_request_pairing(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_broadcast_item(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_should_apply_current_clipboard(`ptr`: Long,`eventId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_broadcast_update(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_confirm_current_clipboard(`ptr`: Long,`eventId`: RustBuffer.ByValue,`success`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_connect_peer(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_disconnect_peer(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_observe_local_clipboard(`ptr`: Long,`content`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_refresh_discovery(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_reject_pairing(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_request_pairing(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_set_peer_auto_connect(`ptr`: Long,`peerId`: RustBuffer.ByValue,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_set_peer_trust_tier(`ptr`: Long,`peerId`: RustBuffer.ByValue,`tier`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_should_apply_current_clipboard(`ptr`: Long,`eventId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_start_discovery(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_start_discovery(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_stop_discovery(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_stop_discovery(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_unpair(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_sync_unpair(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_historymanager_toggle_pin(`ptr`: Long,`id`: RustBuffer.ByValue,`availablePins`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_toggle_pin(`ptr`: Long,`id`: RustBuffer.ByValue,`availablePins`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-external fun uniffi_manis_pocket_core_fn_method_historymanager_update_item_text(`ptr`: Long,`id`: RustBuffer.ByValue,`newText`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_historymanager_unpair(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_historymanager_update_item_text(`ptr`: Long,`id`: RustBuffer.ByValue,`newText`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-external fun uniffi_manis_pocket_core_fn_clone_clipboardobserver(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_clone_clipboardobserver(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
-external fun uniffi_manis_pocket_core_fn_free_clipboardobserver(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_free_clipboardobserver(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 external fun uniffi_manis_pocket_core_fn_init_callback_vtable_clipboardobserver(`vtable`: UniffiVTableCallbackInterfaceClipboardObserver,
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_item_received(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_item_received(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_item_deleted(`ptr`: Long,`itemId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_item_deleted(`ptr`: Long,`itemId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_item_updated(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_item_updated(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_peer_discovered(`ptr`: Long,`peerId`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,`addresses`: RustBuffer.ByValue,`isConnected`: Byte,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_peer_discovered(`ptr`: Long,`peerId`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,`addresses`: RustBuffer.ByValue,`isConnected`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_peer_lost(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_peer_lost(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_pairing_request(`ptr`: Long,`peerId`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,`pin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_pairing_request(`ptr`: Long,`peerId`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,`pin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_pairing_complete(`ptr`: Long,`peerId`: RustBuffer.ByValue,`success`: Byte,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_pairing_complete(`ptr`: Long,`peerId`: RustBuffer.ByValue,`success`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_listening(`ptr`: Long,`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_listening(`ptr`: Long,`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_error(`ptr`: Long,`code`: Int,`message`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_error(`ptr`: Long,`code`: Int,`message`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_file_chunk(`ptr`: Long,`requestId`: RustBuffer.ByValue,`fileName`: RustBuffer.ByValue,`fileSize`: Long,`chunkIndex`: Int,`totalChunks`: Int,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_file_chunk(`ptr`: Long,`requestId`: RustBuffer.ByValue,`fileName`: RustBuffer.ByValue,`fileSize`: Long,`chunkIndex`: Int,`totalChunks`: Int,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_file_download_complete(`ptr`: Long,`requestId`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,`success`: Byte,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_method_clipboardobserver_on_file_download_complete(`ptr`: Long,`requestId`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,`success`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun ffi_manis_pocket_core_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun uniffi_manis_pocket_core_fn_clone_hubeventobserver(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+): Long
+external fun uniffi_manis_pocket_core_fn_free_hubeventobserver(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_manis_pocket_core_fn_init_callback_vtable_hubeventobserver(`vtable`: UniffiVTableCallbackInterfaceHubEventObserver,
+): Unit
+external fun uniffi_manis_pocket_core_fn_method_hubeventobserver_on_hub_event(`ptr`: Long,`eventJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun ffi_manis_pocket_core_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-external fun ffi_manis_pocket_core_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-external fun ffi_manis_pocket_core_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-external fun ffi_manis_pocket_core_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 external fun ffi_manis_pocket_core_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -937,7 +1058,7 @@ external fun ffi_manis_pocket_core_rust_future_cancel_u8(`handle`: Long,
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_u8(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
 external fun ffi_manis_pocket_core_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -945,7 +1066,7 @@ external fun ffi_manis_pocket_core_rust_future_cancel_i8(`handle`: Long,
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_i8(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
 external fun ffi_manis_pocket_core_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -953,7 +1074,7 @@ external fun ffi_manis_pocket_core_rust_future_cancel_u16(`handle`: Long,
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_u16(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Short
 external fun ffi_manis_pocket_core_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -961,7 +1082,7 @@ external fun ffi_manis_pocket_core_rust_future_cancel_i16(`handle`: Long,
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_i16(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Short
 external fun ffi_manis_pocket_core_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -969,7 +1090,7 @@ external fun ffi_manis_pocket_core_rust_future_cancel_u32(`handle`: Long,
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_u32(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Int
 external fun ffi_manis_pocket_core_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -977,7 +1098,7 @@ external fun ffi_manis_pocket_core_rust_future_cancel_i32(`handle`: Long,
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_i32(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Int
 external fun ffi_manis_pocket_core_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -985,7 +1106,7 @@ external fun ffi_manis_pocket_core_rust_future_cancel_u64(`handle`: Long,
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_u64(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
 external fun ffi_manis_pocket_core_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -993,7 +1114,7 @@ external fun ffi_manis_pocket_core_rust_future_cancel_i64(`handle`: Long,
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_i64(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
 external fun ffi_manis_pocket_core_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -1001,7 +1122,7 @@ external fun ffi_manis_pocket_core_rust_future_cancel_f32(`handle`: Long,
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_f32(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Float
 external fun ffi_manis_pocket_core_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -1009,7 +1130,7 @@ external fun ffi_manis_pocket_core_rust_future_cancel_f64(`handle`: Long,
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_f64(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Double
 external fun ffi_manis_pocket_core_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -1017,7 +1138,7 @@ external fun ffi_manis_pocket_core_rust_future_cancel_rust_buffer(`handle`: Long
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_rust_buffer(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 external fun ffi_manis_pocket_core_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
 ): Unit
@@ -1025,10 +1146,10 @@ external fun ffi_manis_pocket_core_rust_future_cancel_void(`handle`: Long,
 ): Unit
 external fun ffi_manis_pocket_core_rust_future_free_void(`handle`: Long,
 ): Unit
-external fun ffi_manis_pocket_core_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+external fun ffi_manis_pocket_core_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 
-
+    
 }
 
 private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
@@ -1045,25 +1166,73 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_add() != 56911.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_clear_all() != 15791.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_clear_all() != 50723.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_clear_unpinned() != 46938.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_clear_unpinned() != 4558.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_count() != 25432.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_contents() != 33309.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_delete() != 22226.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_count() != 6613.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_get_paired_peers() != 36004.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_delete() != 24412.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_load() != 54083.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_get_paired_peers() != 32843.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_migrate_from_swiftdata() != 2055.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_create_group_conversation_json() != 19983.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_ensure_dm_conversation_json() != 53424.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_list_conversations_json() != 44754.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_list_file_shares_json() != 47906.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_list_messages_json() != 10053.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_mark_conversation_read() != 28531.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_request_screen_share() != 6984.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_revoke_file_share() != 6356.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_send_chat_file_json() != 15688.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_send_chat_text_json() != 3324.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_set_share_access_mode() != 49839.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_share_path_json() != 57244.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_hub_stop_screen_share() != 55699.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_import_json_history() != 35008.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_load() != 4249.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_load_metadata() != 10301.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_migrate_from_swiftdata() != 17715.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_remove_paired_peer() != 41724.toShort()) {
@@ -1072,13 +1241,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_request_file() != 39782.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_save_paired_peer() != 29700.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_save_paired_peer() != 64867.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_search() != 34005.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_search() != 35612.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sort() != 37833.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_set_hub_event_observer() != 62862.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sort() != 64425.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_start_sync() != 33426.toShort()) {
@@ -1087,13 +1259,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_stop_sync() != 29672.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_storage_size_bytes() != 52352.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_storage_size_bytes() != 61668.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_accept_pairing() != 21862.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_accept_pairing() != 52571.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_add_peer_address() != 49223.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_add_peer_address() != 57256.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_broadcast_deletion() != 1779.toShort()) {
@@ -1108,34 +1280,49 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_confirm_current_clipboard() != 63805.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_connect_peer() != 14159.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_disconnect_peer() != 56798.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_observe_local_clipboard() != 37709.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_refresh_discovery() != 49637.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_reject_pairing() != 41431.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_reject_pairing() != 46382.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_request_pairing() != 41726.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_request_pairing() != 20471.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_should_apply_current_clipboard() != 4665.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_set_peer_auto_connect() != 26687.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_start_discovery() != 6184.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_set_peer_trust_tier() != 61816.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_stop_discovery() != 10096.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_should_apply_current_clipboard() != 12150.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_unpair() != 13288.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_start_discovery() != 63592.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_toggle_pin() != 39233.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_stop_discovery() != 39325.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_update_item_text() != 42189.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_sync_unpair() != 36378.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_toggle_pin() != 9880.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_unpair() != 41896.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_method_historymanager_update_item_text() != 26232.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_manis_pocket_core_checksum_method_clipboardobserver_on_item_received() != 57985.toShort()) {
@@ -1171,7 +1358,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_manis_pocket_core_checksum_method_clipboardobserver_on_file_download_complete() != 34217.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_manis_pocket_core_checksum_constructor_historymanager_new() != 38126.toShort()) {
+    if (lib.uniffi_manis_pocket_core_checksum_method_hubeventobserver_on_hub_event() != 29112.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_manis_pocket_core_checksum_constructor_historymanager_new() != 22827.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1249,7 +1439,7 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
         }
     }
 
-/**
+/** 
  * Placeholder object used to signal that we're constructing an interface with a FFI handle.
  *
  * This is the first argument for interface constructors that input a raw handle. It exists is that
@@ -1260,7 +1450,7 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
  * */
 object UniffiWithHandle
 
-/**
+/** 
  * Used to instantiate an interface without an actual pointer, for fakes in tests, mostly.
  *
  * @suppress
@@ -1360,6 +1550,29 @@ private class JavaLangRefCleanable(
     val cleanable: java.lang.ref.Cleaner.Cleanable
 ) : UniffiCleaner.Cleanable {
     override fun clean() = cleanable.clean()
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterUInt: FfiConverter<UInt, Int> {
+    override fun lift(value: Int): UInt {
+        return value.toUInt()
+    }
+
+    override fun read(buf: ByteBuffer): UInt {
+        return lift(buf.getInt())
+    }
+
+    override fun lower(value: UInt): Int {
+        return value.toInt()
+    }
+
+    override fun allocationSize(value: UInt) = 4UL
+
+    override fun write(value: UInt, buf: ByteBuffer) {
+        buf.putInt(value.toInt())
+    }
 }
 
 /**
@@ -1654,62 +1867,62 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
  * Platforms (Swift/Kotlin) implement this via UniFFI foreign trait.
  */
 public interface ClipboardObserver {
-
+    
     /**
      * A new clipboard item was received from a synced peer.
      */
     fun `onItemReceived`(`item`: ClipboardItem)
-
+    
     /**
      * An item was deleted by a synced peer.
      */
     fun `onItemDeleted`(`itemId`: kotlin.String)
-
+    
     /**
      * An item was updated (e.g., appended) by a synced peer.
      */
     fun `onItemUpdated`(`item`: ClipboardItem)
-
+    
     /**
      * A peer was discovered on the network.
      */
     fun `onPeerDiscovered`(`peerId`: kotlin.String, `displayName`: kotlin.String, `addresses`: List<kotlin.String>, `isConnected`: kotlin.Boolean)
-
+    
     /**
      * A peer disconnected or went offline.
      */
     fun `onPeerLost`(`peerId`: kotlin.String)
-
+    
     /**
      * A pairing request was received from a peer.
      */
     fun `onPairingRequest`(`peerId`: kotlin.String, `displayName`: kotlin.String, `pin`: kotlin.String)
-
+    
     /**
      * A pairing request completed (accepted or rejected).
      */
     fun `onPairingComplete`(`peerId`: kotlin.String, `success`: kotlin.Boolean)
-
+    
     /**
      * Sync is now listening on the given multiaddress.
      */
     fun `onListening`(`address`: kotlin.String)
-
+    
     /**
      * An error occurred in the sync engine.
      */
     fun `onError`(`code`: kotlin.Int, `message`: kotlin.String)
-
+    
     /**
      * A file chunk was received (append to local temp file).
      */
     fun `onFileChunk`(`requestId`: kotlin.String, `fileName`: kotlin.String, `fileSize`: kotlin.Long, `chunkIndex`: kotlin.Int, `totalChunks`: kotlin.Int, `data`: kotlin.ByteArray)
-
+    
     /**
      * File download completed (or failed).
      */
     fun `onFileDownloadComplete`(`requestId`: kotlin.String, `filePath`: kotlin.String, `success`: kotlin.Boolean)
-
+    
     companion object
 }
 
@@ -1813,11 +2026,11 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         }
     }
 
-
+    
     /**
      * A new clipboard item was received from a synced peer.
      */override fun `onItemReceived`(`item`: ClipboardItem)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_clipboardobserver_on_item_received(
@@ -1825,14 +2038,14 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         FfiConverterTypeClipboardItem.lower(`item`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * An item was deleted by a synced peer.
      */override fun `onItemDeleted`(`itemId`: kotlin.String)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_clipboardobserver_on_item_deleted(
@@ -1840,14 +2053,14 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         FfiConverterString.lower(`itemId`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * An item was updated (e.g., appended) by a synced peer.
      */override fun `onItemUpdated`(`item`: ClipboardItem)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_clipboardobserver_on_item_updated(
@@ -1855,14 +2068,14 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         FfiConverterTypeClipboardItem.lower(`item`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * A peer was discovered on the network.
      */override fun `onPeerDiscovered`(`peerId`: kotlin.String, `displayName`: kotlin.String, `addresses`: List<kotlin.String>, `isConnected`: kotlin.Boolean)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_clipboardobserver_on_peer_discovered(
@@ -1870,14 +2083,14 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         FfiConverterString.lower(`peerId`),FfiConverterString.lower(`displayName`),FfiConverterSequenceString.lower(`addresses`),FfiConverterBoolean.lower(`isConnected`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * A peer disconnected or went offline.
      */override fun `onPeerLost`(`peerId`: kotlin.String)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_clipboardobserver_on_peer_lost(
@@ -1885,14 +2098,14 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         FfiConverterString.lower(`peerId`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * A pairing request was received from a peer.
      */override fun `onPairingRequest`(`peerId`: kotlin.String, `displayName`: kotlin.String, `pin`: kotlin.String)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_clipboardobserver_on_pairing_request(
@@ -1900,14 +2113,14 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         FfiConverterString.lower(`peerId`),FfiConverterString.lower(`displayName`),FfiConverterString.lower(`pin`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * A pairing request completed (accepted or rejected).
      */override fun `onPairingComplete`(`peerId`: kotlin.String, `success`: kotlin.Boolean)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_clipboardobserver_on_pairing_complete(
@@ -1915,14 +2128,14 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         FfiConverterString.lower(`peerId`),FfiConverterBoolean.lower(`success`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * Sync is now listening on the given multiaddress.
      */override fun `onListening`(`address`: kotlin.String)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_clipboardobserver_on_listening(
@@ -1930,14 +2143,14 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         FfiConverterString.lower(`address`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * An error occurred in the sync engine.
      */override fun `onError`(`code`: kotlin.Int, `message`: kotlin.String)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_clipboardobserver_on_error(
@@ -1945,14 +2158,14 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         FfiConverterInt.lower(`code`),FfiConverterString.lower(`message`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * A file chunk was received (append to local temp file).
      */override fun `onFileChunk`(`requestId`: kotlin.String, `fileName`: kotlin.String, `fileSize`: kotlin.Long, `chunkIndex`: kotlin.Int, `totalChunks`: kotlin.Int, `data`: kotlin.ByteArray)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_clipboardobserver_on_file_chunk(
@@ -1960,14 +2173,14 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         FfiConverterString.lower(`requestId`),FfiConverterString.lower(`fileName`),FfiConverterLong.lower(`fileSize`),FfiConverterInt.lower(`chunkIndex`),FfiConverterInt.lower(`totalChunks`),FfiConverterByteArray.lower(`data`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * File download completed (or failed).
      */override fun `onFileDownloadComplete`(`requestId`: kotlin.String, `filePath`: kotlin.String, `success`: kotlin.Boolean)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_clipboardobserver_on_file_download_complete(
@@ -1975,21 +2188,21 @@ open class ClipboardObserverImpl: Disposable, AutoCloseable, ClipboardObserver
         FfiConverterString.lower(`requestId`),FfiConverterString.lower(`filePath`),FfiConverterBoolean.lower(`success`),_status)
 }
     }
+    
+    
+
+    
+
+    
 
 
-
-
-
-
-
-
-
-
+    
+    
     /**
      * @suppress
      */
     companion object
-
+    
 }
 
 
@@ -2325,86 +2538,252 @@ public object FfiConverterTypeClipboardObserver: FfiConverter<ClipboardObserver,
  * - A device belongs to at most one group; must leave before joining another.
  */
 public interface HistoryManagerInterface {
-
+    
     /**
      * Add a new clipboard item. Handles deduplication and size limiting.
      * Rejects items that have no meaningful content.
      */
     fun `add`(`item`: ClipboardItem, `maxSize`: kotlin.Int, `isUnlimited`: kotlin.Boolean): ClipboardItem
-
-    fun `clearAll`(): kotlin.ULong
-
-    fun `clearUnpinned`(): kotlin.ULong
-
-    fun `count`(): kotlin.Long
-
-    fun `delete`(`id`: kotlin.String)
-
+    
     /**
-     * Get all paired peers with their metadata (ID, name, admin status, online status).
-     * Returns JSON strings — each is `{"peerId":..., "displayName":..., "isAdmin":..., "isOnline":...}`.
+     * Deletes everything, pins included, and reports how many went.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the database rejects the delete.
+     */
+    fun `clearAll`(): kotlin.ULong
+    
+    /**
+     * Deletes every unpinned entry and reports how many went.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the database rejects the delete.
+     */
+    fun `clearUnpinned`(): kotlin.ULong
+    
+    /**
+     * Fetch one item's payloads on demand.
+     */
+    fun `contents`(`id`: kotlin.String): List<ClipboardContent>
+    
+    /**
+     * How many entries the history holds.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the database cannot be queried.
+     */
+    fun `count`(): kotlin.Long
+    
+    /**
+     * Deletes one entry and its payloads.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the database rejects the delete.
+     */
+    fun `delete`(`id`: kotlin.String)
+    
+    /**
+     * Get all paired peers with their metadata (ID, name, admin status, online status, trust tier).
+     * Returns JSON strings — each is
+     * `{"peerId":..., "displayName":..., "isAdmin":..., "isOnline":..., "trustTier":...}`.
      */
     fun `getPairedPeers`(): List<kotlin.String>
-
+    
     /**
-     * Load all items from storage.
+     * Creates a multi-device group conversation and returns it as JSON.
+     */
+    fun `hubCreateGroupConversationJson`(`title`: kotlin.String, `memberPeerIds`: List<kotlin.String>): kotlin.String
+    
+    /**
+     * Finds or creates a 1:1 DM conversation with `peer_id` and returns it as JSON.
+     */
+    fun `hubEnsureDmConversationJson`(`peerId`: kotlin.String, `displayName`: kotlin.String): kotlin.String
+    
+    /**
+     * Lists all direct and group conversations as a JSON array.
+     */
+    fun `hubListConversationsJson`(): kotlin.String
+    
+    /**
+     * Lists all active and historical network file shares as a JSON array.
+     */
+    fun `hubListFileSharesJson`(): kotlin.String
+    
+    /**
+     * Lists chronological chat messages for `conversation_id` as a JSON array.
+     */
+    fun `hubListMessagesJson`(`conversationId`: kotlin.String, `limit`: kotlin.UInt): kotlin.String
+    
+    /**
+     * Clears the unread badge for `conversation_id`.
+     */
+    fun `hubMarkConversationRead`(`conversationId`: kotlin.String)
+    
+    /**
+     * Requests a serverless direct P2P screen-sharing session from a paired `SelfDevice`.
+     */
+    fun `hubRequestScreenShare`(`peerId`: kotlin.String, `requesterName`: kotlin.String): kotlin.String
+    
+    /**
+     * Immediately revokes a local network share (`410 Gone`).
+     */
+    fun `hubRevokeFileShare`(`shareId`: kotlin.String)
+    
+    /**
+     * Streams a local file copy to `conversation_id` and returns the stored message JSON.
+     */
+    fun `hubSendChatFileJson`(`conversationId`: kotlin.String, `senderName`: kotlin.String, `filePath`: kotlin.String): kotlin.String
+    
+    /**
+     * Sends a plain-text chat message to `conversation_id` and returns the stored message JSON.
+     */
+    fun `hubSendChatTextJson`(`conversationId`: kotlin.String, `senderName`: kotlin.String, `body`: kotlin.String): kotlin.String
+    
+    /**
+     * Updates a local network share between ReadOnly and ReadWrite.
+     */
+    fun `hubSetShareAccessMode`(`shareId`: kotlin.String, `readWrite`: kotlin.Boolean)
+    
+    /**
+     * Shares a local file or directory over HTTP Range + WebDAV (zero download) and posts a card.
+     */
+    fun `hubSharePathJson`(`conversationId`: kotlin.String, `senderName`: kotlin.String, `localPath`: kotlin.String, `readWrite`: kotlin.Boolean): kotlin.String
+    
+    /**
+     * Stops an active serverless P2P screen-sharing session and notifies `peer_id`.
+     */
+    fun `hubStopScreenShare`(`sessionId`: kotlin.String, `peerId`: kotlin.String?)
+    
+    /**
+     * Imports the history the GTK build kept as a JSON array of strings, newest
+     * first.
+     *
+     * Entries are spaced a second apart so the newest stays newest; an empty or
+     * missing file imports nothing.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the file cannot be read or is not a JSON array
+     * of strings.
+     */
+    fun `importJsonHistory`(`path`: kotlin.String): kotlin.ULong
+    
+    /**
+     * Load all items from storage, payloads included.
      */
     fun `load`(): List<ClipboardItem>
-
+    
+    /**
+     * Load every item without payloads.
+     *
+     * UIs list the whole history but only need payloads for what they render
+     * or copy, so this keeps startup independent of how much content is stored.
+     */
+    fun `loadMetadata`(): List<ClipboardItem>
+    
+    /**
+     * Imports the history of the SwiftUI build, which kept it in a SwiftData
+     * store. Callers should treat a failure as advisory: a store written by a
+     * different schema must not stop the app from starting.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the store cannot be opened, or when its tables
+     * are not the ones the SwiftUI build wrote.
+     */
     fun `migrateFromSwiftdata`(`swiftdataPath`: kotlin.String): kotlin.ULong
-
+    
     /**
      * Remove a paired peer.
      */
     fun `removePairedPeer`(`peerId`: kotlin.String)
-
+    
     /**
      * Request a file download from a peer.
      */
     fun `requestFile`(`peerId`: kotlin.String, `filePath`: kotlin.String)
-
+    
+    /**
+     * Records a peer that has just finished pairing.
+     */
     fun `savePairedPeer`(`peerId`: kotlin.String, `displayName`: kotlin.String, `isAdmin`: kotlin.Boolean)
-
+    
+    /**
+     * Matches `query` against `pool`, in the order the caller asked for.
+     *
+     * # Errors
+     * Never fails today; the signature keeps the search engine swappable.
+     */
     fun `search`(`query`: kotlin.String, `items`: List<ClipboardItem>, `mode`: SearchMode): List<SearchResult>
-
+    
+    /**
+     * Registers a foreign observer (Android/iOS) to receive JSON-serialized
+     * multi-device hub events (chat, shares, serverless screen offers).
+     */
+    fun `setHubEventObserver`(`observer`: HubEventObserver)
+    
+    /**
+     * Orders entries for display, honouring pins and the chosen sort.
+     *
+     * # Errors
+     * Never fails today.
+     */
     fun `sort`(`items`: List<ClipboardItem>, `sortBy`: SortBy, `pinToTop`: kotlin.Boolean): List<ClipboardItem>
-
+    
     /**
      * Start the P2P sync engine. The observer receives all sync events.
      */
     fun `startSync`(`deviceName`: kotlin.String, `deviceId`: kotlin.String, `observer`: ClipboardObserver)
-
+    
     /**
      * Stop the sync engine.
      */
     fun `stopSync`()
-
+    
+    /**
+     * Size of the database file in bytes, or zero when it cannot be read.
+     */
     fun `storageSizeBytes`(`dbPath`: kotlin.String): kotlin.Long
-
+    
+    /**
+     * Accepts a pairing request after the user compared the code.
+     */
     fun `syncAcceptPairing`(`peerId`: kotlin.String, `pin`: kotlin.String)
-
+    
+    /**
+     * Dials an address entered by hand, for networks where mDNS is silent.
+     */
     fun `syncAddPeerAddress`(`address`: kotlin.String)
-
+    
     /**
      * Broadcast a deletion to synced peers.
      */
     fun `syncBroadcastDeletion`(`itemId`: kotlin.String)
-
+    
     /**
      * Broadcast a newly copied item to synced peers.
      */
     fun `syncBroadcastItem`(`item`: ClipboardItem)
-
+    
     /**
      * Broadcast an update to synced peers.
      */
     fun `syncBroadcastUpdate`(`item`: ClipboardItem)
-
+    
     /**
      * Complete a remote clipboard update only after the platform clipboard write.
      */
     fun `syncConfirmCurrentClipboard`(`eventId`: kotlin.String, `success`: kotlin.Boolean)
-
+    
+    /**
+     * Bluetooth-style manual connect: clears manual disconnect pause and probes
+     * every saved multi-NIC route of `peer_id` sequentially until one succeeds.
+     */
+    fun `syncConnectPeer`(`peerId`: kotlin.String)
+    
+    /**
+     * Bluetooth-style manual disconnect: closes the P2P session and pauses auto-reconnect.
+     */
+    fun `syncDisconnectPeer`(`peerId`: kotlin.String)
+    
     /**
      * Report the actual system clipboard.
      *
@@ -2412,28 +2791,77 @@ public interface HistoryManagerInterface {
      * content the protocol cannot share: that would clear the peer.
      */
     fun `syncObserveLocalClipboard`(`content`: ClipboardContent?)
-
+    
     /**
      * Restart discovery to find new peers.
      */
     fun `syncRefreshDiscovery`()
-
+    
+    /**
+     * Declines a pairing request.
+     */
     fun `syncRejectPairing`(`peerId`: kotlin.String)
-
+    
+    /**
+     * Asks a discovered peer to pair; the peer answers with a six-digit code.
+     */
     fun `syncRequestPairing`(`peerId`: kotlin.String)
-
+    
+    /**
+     * Persists and applies whether `peer_id` automatically reconnects on startup/discovery.
+     */
+    fun `syncSetPeerAutoConnect`(`peerId`: kotlin.String, `enabled`: kotlin.Boolean)
+    
+    /**
+     * Sets a paired peer's trust tier (`"self_device"` vs `"friend"`).
+     */
+    fun `syncSetPeerTrustTier`(`peerId`: kotlin.String, `tier`: kotlin.String)
+    
+    /**
+     * Whether a clipboard event came from this device, in which case applying it
+     * would overwrite what the user just copied.
+     */
     fun `syncShouldApplyCurrentClipboard`(`eventId`: kotlin.String): kotlin.Boolean
-
+    
+    /**
+     * Starts local discovery. The current engine reports readiness at build time,
+     * so this is a no-op kept for the platform layer.
+     */
     fun `syncStartDiscovery`()
-
+    
+    /**
+     * Stops local discovery; the counterpart of [`Self::sync_start_discovery`].
+     */
     fun `syncStopDiscovery`()
-
+    
+    /**
+     * Drops a paired peer from the running engine and from the register.
+     */
     fun `syncUnpair`(`peerId`: kotlin.String)
-
+    
+    /**
+     * Pins an entry with the next free letter, or unpins it.
+     *
+     * # Errors
+     * [`CoreError::NotFound`] when the id is unknown, and [`CoreError::Storage`]
+     * when the update fails.
+     */
     fun `togglePin`(`id`: kotlin.String, `availablePins`: List<kotlin.String>): ClipboardItem
-
+    
+    /**
+     * Forget a device: tell the running engine to drop it and delete the record,
+     * so a later start does not resurrect it from the database.
+     */
+    fun `unpair`(`peerId`: kotlin.String)
+    
+    /**
+     * Replaces the text of an entry with what a peer sent.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the update fails.
+     */
     fun `updateItemText`(`id`: kotlin.String, `newText`: kotlin.String): ClipboardItem
-
+    
     companion object
 }
 
@@ -2473,11 +2901,17 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         this.handle = 0
         this.cleanable = null
     }
+    /**
+     * Opens the history at `db_path`, creating and migrating it as needed.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the database cannot be opened or migrated.
+     */
     constructor(`dbPath`: kotlin.String) :
-        this(UniffiWithHandle,
+        this(UniffiWithHandle, 
     uniffiRustCallWithError(CoreException) { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_constructor_historymanager_new(
-
+    
         FfiConverterString.lower(`dbPath`),_status)
 }
     )
@@ -2553,7 +2987,7 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         }
     }
 
-
+    
     /**
      * Add a new clipboard item. Handles deduplication and size limiting.
      * Rejects items that have no meaningful content.
@@ -2569,9 +3003,15 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
-
-
+    
+    /**
+     * Deletes everything, pins included, and reports how many went.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the database rejects the delete.
+     */
     @Throws(CoreException::class)override fun `clearAll`(): kotlin.ULong {
             return FfiConverterULong.lift(
     callWithHandle {
@@ -2583,9 +3023,15 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
-
-
+    
+    /**
+     * Deletes every unpinned entry and reports how many went.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the database rejects the delete.
+     */
     @Throws(CoreException::class)override fun `clearUnpinned`(): kotlin.ULong {
             return FfiConverterULong.lift(
     callWithHandle {
@@ -2597,9 +3043,32 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
+    
+    /**
+     * Fetch one item's payloads on demand.
+     */
+    @Throws(CoreException::class)override fun `contents`(`id`: kotlin.String): List<ClipboardContent> {
+            return FfiConverterSequenceTypeClipboardContent.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_contents(
+        it,
+        FfiConverterString.lower(`id`),_status)
+}
+    }
+    )
+    }
+    
 
-
+    
+    /**
+     * How many entries the history holds.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the database cannot be queried.
+     */
     @Throws(CoreException::class)override fun `count`(): kotlin.Long {
             return FfiConverterLong.lift(
     callWithHandle {
@@ -2611,11 +3080,17 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
-
-
+    
+    /**
+     * Deletes one entry and its payloads.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the database rejects the delete.
+     */
     @Throws(CoreException::class)override fun `delete`(`id`: kotlin.String)
-        =
+        = 
     callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_delete(
@@ -2623,13 +3098,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`id`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
-     * Get all paired peers with their metadata (ID, name, admin status, online status).
-     * Returns JSON strings — each is `{"peerId":..., "displayName":..., "isAdmin":..., "isOnline":...}`.
+     * Get all paired peers with their metadata (ID, name, admin status, online status, trust tier).
+     * Returns JSON strings — each is
+     * `{"peerId":..., "displayName":..., "isAdmin":..., "isOnline":..., "trustTier":...}`.
      */override fun `getPairedPeers`(): List<kotlin.String> {
             return FfiConverterSequenceString.lift(
     callWithHandle {
@@ -2641,11 +3117,252 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
-
-
+    
     /**
-     * Load all items from storage.
+     * Creates a multi-device group conversation and returns it as JSON.
+     */
+    @Throws(CoreException::class)override fun `hubCreateGroupConversationJson`(`title`: kotlin.String, `memberPeerIds`: List<kotlin.String>): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_create_group_conversation_json(
+        it,
+        FfiConverterString.lower(`title`),FfiConverterSequenceString.lower(`memberPeerIds`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Finds or creates a 1:1 DM conversation with `peer_id` and returns it as JSON.
+     */
+    @Throws(CoreException::class)override fun `hubEnsureDmConversationJson`(`peerId`: kotlin.String, `displayName`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_ensure_dm_conversation_json(
+        it,
+        FfiConverterString.lower(`peerId`),FfiConverterString.lower(`displayName`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Lists all direct and group conversations as a JSON array.
+     */
+    @Throws(CoreException::class)override fun `hubListConversationsJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_list_conversations_json(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Lists all active and historical network file shares as a JSON array.
+     */
+    @Throws(CoreException::class)override fun `hubListFileSharesJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_list_file_shares_json(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Lists chronological chat messages for `conversation_id` as a JSON array.
+     */
+    @Throws(CoreException::class)override fun `hubListMessagesJson`(`conversationId`: kotlin.String, `limit`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_list_messages_json(
+        it,
+        FfiConverterString.lower(`conversationId`),FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Clears the unread badge for `conversation_id`.
+     */
+    @Throws(CoreException::class)override fun `hubMarkConversationRead`(`conversationId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_mark_conversation_read(
+        it,
+        FfiConverterString.lower(`conversationId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Requests a serverless direct P2P screen-sharing session from a paired `SelfDevice`.
+     */
+    @Throws(CoreException::class)override fun `hubRequestScreenShare`(`peerId`: kotlin.String, `requesterName`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_request_screen_share(
+        it,
+        FfiConverterString.lower(`peerId`),FfiConverterString.lower(`requesterName`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Immediately revokes a local network share (`410 Gone`).
+     */
+    @Throws(CoreException::class)override fun `hubRevokeFileShare`(`shareId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_revoke_file_share(
+        it,
+        FfiConverterString.lower(`shareId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Streams a local file copy to `conversation_id` and returns the stored message JSON.
+     */
+    @Throws(CoreException::class)override fun `hubSendChatFileJson`(`conversationId`: kotlin.String, `senderName`: kotlin.String, `filePath`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_send_chat_file_json(
+        it,
+        FfiConverterString.lower(`conversationId`),FfiConverterString.lower(`senderName`),FfiConverterString.lower(`filePath`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Sends a plain-text chat message to `conversation_id` and returns the stored message JSON.
+     */
+    @Throws(CoreException::class)override fun `hubSendChatTextJson`(`conversationId`: kotlin.String, `senderName`: kotlin.String, `body`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_send_chat_text_json(
+        it,
+        FfiConverterString.lower(`conversationId`),FfiConverterString.lower(`senderName`),FfiConverterString.lower(`body`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Updates a local network share between ReadOnly and ReadWrite.
+     */
+    @Throws(CoreException::class)override fun `hubSetShareAccessMode`(`shareId`: kotlin.String, `readWrite`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_set_share_access_mode(
+        it,
+        FfiConverterString.lower(`shareId`),FfiConverterBoolean.lower(`readWrite`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Shares a local file or directory over HTTP Range + WebDAV (zero download) and posts a card.
+     */
+    @Throws(CoreException::class)override fun `hubSharePathJson`(`conversationId`: kotlin.String, `senderName`: kotlin.String, `localPath`: kotlin.String, `readWrite`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_share_path_json(
+        it,
+        FfiConverterString.lower(`conversationId`),FfiConverterString.lower(`senderName`),FfiConverterString.lower(`localPath`),FfiConverterBoolean.lower(`readWrite`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Stops an active serverless P2P screen-sharing session and notifies `peer_id`.
+     */override fun `hubStopScreenShare`(`sessionId`: kotlin.String, `peerId`: kotlin.String?)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_hub_stop_screen_share(
+        it,
+        FfiConverterString.lower(`sessionId`),FfiConverterOptionalString.lower(`peerId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Imports the history the GTK build kept as a JSON array of strings, newest
+     * first.
+     *
+     * Entries are spaced a second apart so the newest stays newest; an empty or
+     * missing file imports nothing.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the file cannot be read or is not a JSON array
+     * of strings.
+     */
+    @Throws(CoreException::class)override fun `importJsonHistory`(`path`: kotlin.String): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_import_json_history(
+        it,
+        FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Load all items from storage, payloads included.
      */
     @Throws(CoreException::class)override fun `load`(): List<ClipboardItem> {
             return FfiConverterSequenceTypeClipboardItem.lift(
@@ -2658,9 +3375,38 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
+    
+    /**
+     * Load every item without payloads.
+     *
+     * UIs list the whole history but only need payloads for what they render
+     * or copy, so this keeps startup independent of how much content is stored.
+     */
+    @Throws(CoreException::class)override fun `loadMetadata`(): List<ClipboardItem> {
+            return FfiConverterSequenceTypeClipboardItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_load_metadata(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
 
-
+    
+    /**
+     * Imports the history of the SwiftUI build, which kept it in a SwiftData
+     * store. Callers should treat a failure as advisory: a store written by a
+     * different schema must not stop the app from starting.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the store cannot be opened, or when its tables
+     * are not the ones the SwiftUI build wrote.
+     */
     @Throws(CoreException::class)override fun `migrateFromSwiftdata`(`swiftdataPath`: kotlin.String): kotlin.ULong {
             return FfiConverterULong.lift(
     callWithHandle {
@@ -2672,13 +3418,13 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
-
-
+    
     /**
      * Remove a paired peer.
      */override fun `removePairedPeer`(`peerId`: kotlin.String)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_remove_paired_peer(
@@ -2686,14 +3432,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`peerId`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * Request a file download from a peer.
      */override fun `requestFile`(`peerId`: kotlin.String, `filePath`: kotlin.String)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_request_file(
@@ -2701,11 +3447,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`peerId`),FfiConverterString.lower(`filePath`),_status)
 }
     }
+    
+    
 
-
-
-    override fun `savePairedPeer`(`peerId`: kotlin.String, `displayName`: kotlin.String, `isAdmin`: kotlin.Boolean)
-        =
+    
+    /**
+     * Records a peer that has just finished pairing.
+     */override fun `savePairedPeer`(`peerId`: kotlin.String, `displayName`: kotlin.String, `isAdmin`: kotlin.Boolean)
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_save_paired_peer(
@@ -2713,10 +3462,16 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`peerId`),FfiConverterString.lower(`displayName`),FfiConverterBoolean.lower(`isAdmin`),_status)
 }
     }
+    
+    
 
-
-
-    override fun `search`(`query`: kotlin.String, `items`: List<ClipboardItem>, `mode`: SearchMode): List<SearchResult> {
+    
+    /**
+     * Matches `query` against `pool`, in the order the caller asked for.
+     *
+     * # Errors
+     * Never fails today; the signature keeps the search engine swappable.
+     */override fun `search`(`query`: kotlin.String, `items`: List<ClipboardItem>, `mode`: SearchMode): List<SearchResult> {
             return FfiConverterSequenceTypeSearchResult.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2727,9 +3482,31 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
+    
+    /**
+     * Registers a foreign observer (Android/iOS) to receive JSON-serialized
+     * multi-device hub events (chat, shares, serverless screen offers).
+     */override fun `setHubEventObserver`(`observer`: HubEventObserver)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_set_hub_event_observer(
+        it,
+        FfiConverterTypeHubEventObserver.lower(`observer`),_status)
+}
+    }
+    
+    
 
-    override fun `sort`(`items`: List<ClipboardItem>, `sortBy`: SortBy, `pinToTop`: kotlin.Boolean): List<ClipboardItem> {
+    
+    /**
+     * Orders entries for display, honouring pins and the chosen sort.
+     *
+     * # Errors
+     * Never fails today.
+     */override fun `sort`(`items`: List<ClipboardItem>, `sortBy`: SortBy, `pinToTop`: kotlin.Boolean): List<ClipboardItem> {
             return FfiConverterSequenceTypeClipboardItem.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2740,14 +3517,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
-
-
+    
     /**
      * Start the P2P sync engine. The observer receives all sync events.
      */
     @Throws(CoreException::class)override fun `startSync`(`deviceName`: kotlin.String, `deviceId`: kotlin.String, `observer`: ClipboardObserver)
-        =
+        = 
     callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_start_sync(
@@ -2755,15 +3532,15 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`deviceName`),FfiConverterString.lower(`deviceId`),FfiConverterTypeClipboardObserver.lower(`observer`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * Stop the sync engine.
      */
     @Throws(CoreException::class)override fun `stopSync`()
-        =
+        = 
     callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_stop_sync(
@@ -2771,10 +3548,13 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         _status)
 }
     }
+    
+    
 
-
-
-    override fun `storageSizeBytes`(`dbPath`: kotlin.String): kotlin.Long {
+    
+    /**
+     * Size of the database file in bytes, or zero when it cannot be read.
+     */override fun `storageSizeBytes`(`dbPath`: kotlin.String): kotlin.Long {
             return FfiConverterLong.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2785,10 +3565,13 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
-
-    override fun `syncAcceptPairing`(`peerId`: kotlin.String, `pin`: kotlin.String)
-        =
+    
+    /**
+     * Accepts a pairing request after the user compared the code.
+     */override fun `syncAcceptPairing`(`peerId`: kotlin.String, `pin`: kotlin.String)
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_accept_pairing(
@@ -2796,11 +3579,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`peerId`),FfiConverterString.lower(`pin`),_status)
 }
     }
+    
+    
 
-
-
-    override fun `syncAddPeerAddress`(`address`: kotlin.String)
-        =
+    
+    /**
+     * Dials an address entered by hand, for networks where mDNS is silent.
+     */override fun `syncAddPeerAddress`(`address`: kotlin.String)
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_add_peer_address(
@@ -2808,14 +3594,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`address`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * Broadcast a deletion to synced peers.
      */override fun `syncBroadcastDeletion`(`itemId`: kotlin.String)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_broadcast_deletion(
@@ -2823,14 +3609,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`itemId`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * Broadcast a newly copied item to synced peers.
      */override fun `syncBroadcastItem`(`item`: ClipboardItem)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_broadcast_item(
@@ -2838,14 +3624,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterTypeClipboardItem.lower(`item`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * Broadcast an update to synced peers.
      */override fun `syncBroadcastUpdate`(`item`: ClipboardItem)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_broadcast_update(
@@ -2853,14 +3639,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterTypeClipboardItem.lower(`item`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * Complete a remote clipboard update only after the platform clipboard write.
      */override fun `syncConfirmCurrentClipboard`(`eventId`: kotlin.String, `success`: kotlin.Boolean)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_confirm_current_clipboard(
@@ -2868,17 +3654,50 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`eventId`),FfiConverterBoolean.lower(`success`),_status)
 }
     }
+    
+    
 
+    
+    /**
+     * Bluetooth-style manual connect: clears manual disconnect pause and probes
+     * every saved multi-NIC route of `peer_id` sequentially until one succeeds.
+     */
+    @Throws(CoreException::class)override fun `syncConnectPeer`(`peerId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_connect_peer(
+        it,
+        FfiConverterString.lower(`peerId`),_status)
+}
+    }
+    
+    
 
+    
+    /**
+     * Bluetooth-style manual disconnect: closes the P2P session and pauses auto-reconnect.
+     */
+    @Throws(CoreException::class)override fun `syncDisconnectPeer`(`peerId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_disconnect_peer(
+        it,
+        FfiConverterString.lower(`peerId`),_status)
+}
+    }
+    
+    
 
-
+    
     /**
      * Report the actual system clipboard.
      *
      * `None` means the clipboard is empty. Callers must not call this for
      * content the protocol cannot share: that would clear the peer.
      */override fun `syncObserveLocalClipboard`(`content`: ClipboardContent?)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_observe_local_clipboard(
@@ -2886,14 +3705,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterOptionalTypeClipboardContent.lower(`content`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * Restart discovery to find new peers.
      */override fun `syncRefreshDiscovery`()
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_refresh_discovery(
@@ -2901,11 +3720,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         _status)
 }
     }
+    
+    
 
-
-
-    override fun `syncRejectPairing`(`peerId`: kotlin.String)
-        =
+    
+    /**
+     * Declines a pairing request.
+     */override fun `syncRejectPairing`(`peerId`: kotlin.String)
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_reject_pairing(
@@ -2913,11 +3735,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`peerId`),_status)
 }
     }
+    
+    
 
-
-
-    override fun `syncRequestPairing`(`peerId`: kotlin.String)
-        =
+    
+    /**
+     * Asks a discovered peer to pair; the peer answers with a six-digit code.
+     */override fun `syncRequestPairing`(`peerId`: kotlin.String)
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_request_pairing(
@@ -2925,10 +3750,46 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`peerId`),_status)
 }
     }
+    
+    
 
+    
+    /**
+     * Persists and applies whether `peer_id` automatically reconnects on startup/discovery.
+     */
+    @Throws(CoreException::class)override fun `syncSetPeerAutoConnect`(`peerId`: kotlin.String, `enabled`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_set_peer_auto_connect(
+        it,
+        FfiConverterString.lower(`peerId`),FfiConverterBoolean.lower(`enabled`),_status)
+}
+    }
+    
+    
 
+    
+    /**
+     * Sets a paired peer's trust tier (`"self_device"` vs `"friend"`).
+     */
+    @Throws(CoreException::class)override fun `syncSetPeerTrustTier`(`peerId`: kotlin.String, `tier`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_set_peer_trust_tier(
+        it,
+        FfiConverterString.lower(`peerId`),FfiConverterString.lower(`tier`),_status)
+}
+    }
+    
+    
 
-    override fun `syncShouldApplyCurrentClipboard`(`eventId`: kotlin.String): kotlin.Boolean {
+    
+    /**
+     * Whether a clipboard event came from this device, in which case applying it
+     * would overwrite what the user just copied.
+     */override fun `syncShouldApplyCurrentClipboard`(`eventId`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2939,10 +3800,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
-
-    override fun `syncStartDiscovery`()
-        =
+    
+    /**
+     * Starts local discovery. The current engine reports readiness at build time,
+     * so this is a no-op kept for the platform layer.
+     */override fun `syncStartDiscovery`()
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_start_discovery(
@@ -2950,11 +3815,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         _status)
 }
     }
+    
+    
 
-
-
-    override fun `syncStopDiscovery`()
-        =
+    
+    /**
+     * Stops local discovery; the counterpart of [`Self::sync_start_discovery`].
+     */override fun `syncStopDiscovery`()
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_stop_discovery(
@@ -2962,11 +3830,14 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         _status)
 }
     }
+    
+    
 
-
-
-    override fun `syncUnpair`(`peerId`: kotlin.String)
-        =
+    
+    /**
+     * Drops a paired peer from the running engine and from the register.
+     */override fun `syncUnpair`(`peerId`: kotlin.String)
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_sync_unpair(
@@ -2974,10 +3845,17 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
         FfiConverterString.lower(`peerId`),_status)
 }
     }
+    
+    
 
-
-
-
+    
+    /**
+     * Pins an entry with the next free letter, or unpins it.
+     *
+     * # Errors
+     * [`CoreError::NotFound`] when the id is unknown, and [`CoreError::Storage`]
+     * when the update fails.
+     */
     @Throws(CoreException::class)override fun `togglePin`(`id`: kotlin.String, `availablePins`: List<kotlin.String>): ClipboardItem {
             return FfiConverterTypeClipboardItem.lift(
     callWithHandle {
@@ -2989,9 +3867,31 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
 
+    
+    /**
+     * Forget a device: tell the running engine to drop it and delete the record,
+     * so a later start does not resurrect it from the database.
+     */override fun `unpair`(`peerId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_historymanager_unpair(
+        it,
+        FfiConverterString.lower(`peerId`),_status)
+}
+    }
+    
+    
 
-
+    
+    /**
+     * Replaces the text of an entry with what a peer sent.
+     *
+     * # Errors
+     * [`CoreError::Storage`] when the update fails.
+     */
     @Throws(CoreException::class)override fun `updateItemText`(`id`: kotlin.String, `newText`: kotlin.String): ClipboardItem {
             return FfiConverterTypeClipboardItem.lift(
     callWithHandle {
@@ -3003,20 +3903,20 @@ open class HistoryManager: Disposable, AutoCloseable, HistoryManagerInterface
     }
     )
     }
+    
+
+    
+
+    
 
 
-
-
-
-
-
-
-
+    
+    
     /**
      * @suppress
      */
     companion object
-
+    
 }
 
 
@@ -3044,6 +3944,327 @@ public object FfiConverterTypeHistoryManager: FfiConverter<HistoryManager, Long>
 }
 
 
+// This template implements a class for working with a Rust struct via a handle
+// to the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque handle to the underlying Rust struct.
+//     Method calls need to read this handle from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its handle should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the handle, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the handle, but is interrupted
+//      before it can pass the handle over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read handle value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
+ * Foreign callback interface for real-time Multi-Device Hub events
+ * (chat messages, group updates, network share updates, and serverless P2P screen offers).
+ */
+public interface HubEventObserver {
+    
+    /**
+     * Invoked whenever a hub event occurs; `event_json` is a tagged JSON object
+     * serialized from `crate::chat::ChatSyncEvent`.
+     */
+    fun `onHubEvent`(`eventJson`: kotlin.String)
+    
+    companion object
+}
+
+/**
+ * Foreign callback interface for real-time Multi-Device Hub events
+ * (chat messages, group updates, network share updates, and serverless P2P screen offers).
+ */
+open class HubEventObserverImpl: Disposable, AutoCloseable, HubEventObserver
+{
+
+    @Suppress("UNUSED_PARAMETER")
+    /**
+     * @suppress
+     */
+    constructor(withHandle: UniffiWithHandle, handle: Long) {
+        this.handle = handle
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
+    }
+
+    /**
+     * @suppress
+     *
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noHandle: NoHandle) {
+        this.handle = 0
+        this.cleanable = null
+    }
+
+    protected val handle: Long
+    protected val cleanable: UniffiCleaner.Cleanable?
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the handle being freed concurrently.
+        try {
+            return block(this.uniffiCloneHandle())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
+        override fun run() {
+            if (handle == 0.toLong()) {
+                // Fake object created with `NoHandle`, don't try to free.
+                return;
+            }
+            uniffiRustCall { status ->
+                UniffiLib.uniffi_manis_pocket_core_fn_free_hubeventobserver(handle, status)
+            }
+        }
+    }
+
+    /**
+     * @suppress
+     */
+    fun uniffiCloneHandle(): Long {
+        if (handle == 0.toLong()) {
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
+        }
+        return uniffiRustCall() { status ->
+            UniffiLib.uniffi_manis_pocket_core_fn_clone_hubeventobserver(handle, status)
+        }
+    }
+
+    
+    /**
+     * Invoked whenever a hub event occurs; `event_json` is a tagged JSON object
+     * serialized from `crate::chat::ChatSyncEvent`.
+     */override fun `onHubEvent`(`eventJson`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_manis_pocket_core_fn_method_hubeventobserver_on_hub_event(
+        it,
+        FfiConverterString.lower(`eventJson`),_status)
+}
+    }
+    
+    
+
+    
+
+    
+
+
+    
+    
+    /**
+     * @suppress
+     */
+    companion object
+    
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceHubEventObserver {
+    internal object `onHubEvent`: UniffiCallbackInterfaceHubEventObserverMethod0 {
+        override fun callback(`uniffiHandle`: Long,`eventJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHubEventObserver.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onHubEvent`(
+                    FfiConverterString.lift(`eventJson`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeHubEventObserver.handleMap.remove(handle)
+        }
+    }
+
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypeHubEventObserver.handleMap.clone(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceHubEventObserver.UniffiByValue(
+        uniffiFree,
+        uniffiClone,
+        `onHubEvent`,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_manis_pocket_core_fn_init_callback_vtable_hubeventobserver(vtable)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeHubEventObserver: FfiConverter<HubEventObserver, Long> {
+    internal val handleMap = UniffiHandleMap<HubEventObserver>()
+
+    override fun lower(value: HubEventObserver): Long {
+        if (value is HubEventObserverImpl) {
+             // Rust-implemented object.  Clone the handle and return it
+            return value.uniffiCloneHandle()
+         } else {
+            // Kotlin object, generate a new vtable handle and return that.
+            return handleMap.insert(value)
+         }
+    }
+
+    override fun lift(value: Long): HubEventObserver {
+        if ((value and 1.toLong()) == 0.toLong()) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return HubEventObserverImpl(UniffiWithHandle, value)
+        } else {
+            // Kotlin-generated handle, get the object from the handle map
+            return handleMap.remove(value)
+        }
+    }
+
+    override fun read(buf: ByteBuffer): HubEventObserver {
+        return lift(buf.getLong())
+    }
+
+    override fun allocationSize(value: HubEventObserver) = 8UL
+
+    override fun write(value: HubEventObserver, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
+
+
 
 /**
  * A single content entry within a clipboard item (e.g., text, image data, file URL).
@@ -3053,18 +4274,18 @@ data class ClipboardContent (
      * UTI string like "public.utf8-plain-text", "public.png", etc.
      */
     var `contentType`: kotlin.String
-    ,
+    , 
     /**
      * Raw bytes of the content value.
      */
     var `value`: kotlin.ByteArray?
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -3096,46 +4317,67 @@ public object FfiConverterTypeClipboardContent: FfiConverterRustBuffer<Clipboard
  * A clipboard history item — the central domain model.
  */
 data class ClipboardItem (
+    /**
+     * Stable identifier, also used as the search key and the sync identity.
+     */
     var `id`: kotlin.String
-    ,
+    , 
+    /**
+     * Bundle id or window class of the app that copied it, when known.
+     */
     var `application`: kotlin.String?
-    ,
+    , 
     /**
      * Unix epoch milliseconds
      */
     var `firstCopiedAt`: kotlin.Long
-    ,
+    , 
     /**
      * Unix epoch milliseconds
      */
     var `lastCopiedAt`: kotlin.Long
-    ,
+    , 
+    /**
+     * How often the same payload has been copied.
+     */
     var `numberOfCopies`: kotlin.Int
-    ,
+    , 
     /**
      * Pin key character (e.g., "b", "c"), or None if unpinned
      */
     var `pin`: kotlin.String?
-    ,
+    , 
+    /**
+     * The line the list shows: text, a file name, or a label for an image.
+     */
     var `title`: kotlin.String
-    ,
+    , 
+    /**
+     * One entry per representation. Metadata loads leave these empty.
+     */
     var `contents`: List<ClipboardContent>
-    ,
+    , 
     /**
      * Unix epoch milliseconds
      */
     var `syncTimestamp`: kotlin.Long
-    ,
+    , 
+    /**
+     * Peer that sent it, when it did not originate here.
+     */
     var `syncSource`: kotlin.String?
-    ,
+    , 
+    /**
+     * Tombstone flag: the entry was deleted on another device.
+     */
     var `syncDeleted`: kotlin.Boolean
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -3194,16 +4436,22 @@ public object FfiConverterTypeClipboardItem: FfiConverterRustBuffer<ClipboardIte
  * Half-open Unicode scalar range in the original title for search highlighting.
  */
 data class MatchRange (
+    /**
+     * First matching scalar.
+     */
     var `start`: kotlin.Long
-    ,
+    , 
+    /**
+     * One past the last matching scalar.
+     */
     var `end`: kotlin.Long
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -3235,24 +4483,27 @@ public object FfiConverterTypeMatchRange: FfiConverterRustBuffer<MatchRange> {
  * Result of a search operation.
  */
 data class SearchResult (
+    /**
+     * The entry that matched.
+     */
     var `item`: ClipboardItem
-    ,
+    , 
     /**
      * Fuzzy match score (lower is better). None for exact/regex matches.
      */
     var `score`: kotlin.Double?
-    ,
+    , 
     /**
      * Unicode scalar ranges in the original title that match the query.
      */
     var `ranges`: List<MatchRange>
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -3285,49 +4536,76 @@ public object FfiConverterTypeSearchResult: FfiConverterRustBuffer<SearchResult>
 
 
 
+/**
+ * Everything the core can fail with.
+ */
 sealed class CoreException: kotlin.Exception() {
-
+    
+    /**
+     * The database, the filesystem or a stored payload was unusable.
+     */
     class Storage(
-
+        
+        /**
+         * What went wrong, already formatted for the caller.
+         */
         val `msg`: kotlin.String
         ) : CoreException() {
         override val message
             get() = "msg=${ `msg` }"
     }
-
+    
+    /**
+     * The caller named an entry that is not there.
+     */
     class NotFound(
-
+        
+        /**
+         * The id that was looked up.
+         */
         val `id`: kotlin.String
         ) : CoreException() {
         override val message
             get() = "id=${ `id` }"
     }
-
+    
+    /**
+     * The caller passed something the core cannot use.
+     */
     class InvalidArg(
-
+        
+        /**
+         * What was wrong with the argument.
+         */
         val `msg`: kotlin.String
         ) : CoreException() {
         override val message
             get() = "msg=${ `msg` }"
     }
-
+    
+    /**
+     * The sync engine or its protocol rejected the operation.
+     */
     class Sync(
-
+        
+        /**
+         * What went wrong, already formatted for the caller.
+         */
         val `msg`: kotlin.String
         ) : CoreException() {
         override val message
             get() = "msg=${ `msg` }"
     }
+    
 
-
-
+    
 
 
     companion object ErrorHandler : UniffiRustCallStatusErrorHandler<CoreException> {
         override fun lift(error_buf: RustBuffer.ByValue): CoreException = FfiConverterTypeCoreError.lift(error_buf)
     }
 
-
+    
 }
 
 /**
@@ -3335,7 +4613,7 @@ sealed class CoreException: kotlin.Exception() {
  */
 public object FfiConverterTypeCoreError : FfiConverterRustBuffer<CoreException> {
     override fun read(buf: ByteBuffer): CoreException {
-
+        
 
         return when(buf.getInt()) {
             1 -> CoreException.Storage(
@@ -3408,15 +4686,30 @@ public object FfiConverterTypeCoreError : FfiConverterRustBuffer<CoreException> 
 
 
 
+/**
+ * How a query is matched against titles.
+ */
 
 enum class SearchMode {
-
+    
+    /**
+     * Case-insensitive substring.
+     */
     EXACT,
+    /**
+     * Characters in order with gaps allowed.
+     */
     FUZZY,
+    /**
+     * A regular expression, which may fail to compile.
+     */
     REGEXP,
+    /**
+     * Exact, falling back to fuzzy when nothing matches literally.
+     */
     MIXED;
 
-
+    
 
 
     companion object
@@ -3444,14 +4737,26 @@ public object FfiConverterTypeSearchMode: FfiConverterRustBuffer<SearchMode> {
 
 
 
+/**
+ * The order the list is shown in.
+ */
 
 enum class SortBy {
-
+    
+    /**
+     * Most recently copied first.
+     */
     LAST_COPIED_AT,
+    /**
+     * Oldest copy first.
+     */
     FIRST_COPIED_AT,
+    /**
+     * Most copied first.
+     */
     NUMBER_OF_COPIES;
 
-
+    
 
 
     companion object
@@ -3569,6 +4874,38 @@ public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteA
         } else {
             buf.put(1)
             FfiConverterByteArray.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeClipboardContent: FfiConverterRustBuffer<ClipboardContent?> {
+    override fun read(buf: ByteBuffer): ClipboardContent? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeClipboardContent.read(buf)
+    }
+
+    override fun allocationSize(value: ClipboardContent?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeClipboardContent.allocationSize(value)
+        }
+    }
+
+    override fun write(value: ClipboardContent?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeClipboardContent.write(value, buf)
         }
     }
 }
@@ -3713,31 +5050,3 @@ public object FfiConverterSequenceTypeSearchResult: FfiConverterRustBuffer<List<
     }
 }
 
-/**
- * @suppress
- */
-public object FfiConverterOptionalTypeClipboardContent: FfiConverterRustBuffer<ClipboardContent?> {
-    override fun read(buf: ByteBuffer): ClipboardContent? {
-        if (buf.get().toInt() == 0) {
-            return null
-        }
-        return FfiConverterTypeClipboardContent.read(buf)
-    }
-
-    override fun allocationSize(value: ClipboardContent?): ULong {
-        if (value == null) {
-            return 1UL
-        } else {
-            return 1UL + FfiConverterTypeClipboardContent.allocationSize(value)
-        }
-    }
-
-    override fun write(value: ClipboardContent?, buf: ByteBuffer) {
-        if (value == null) {
-            buf.put(0)
-        } else {
-            buf.put(1)
-            FfiConverterTypeClipboardContent.write(value, buf)
-        }
-    }
-}

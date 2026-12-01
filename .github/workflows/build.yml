@@ -140,6 +140,47 @@ jobs:
           path: dist/ManisPocket-linux-x86_64.tar.gz
           if-no-files-found: error
 
+  build-windows:
+    name: Build Manis Pocket (Windows)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+          cache-on-failure: true
+
+      - name: Lint
+        run: cargo clippy -p manis-pocket-app --all-targets -- -D warnings
+
+      - name: Test
+        run: |
+          cargo test -p manis-pocket-app
+          cargo test -p manis-pocket-core
+          cargo test -p manis-pocket-sync --lib
+
+      - name: Build
+        env:
+          MANIS_POCKET_VERSION: ${{ needs.version.outputs.version }}
+        run: cargo build --release -p manis-pocket-app
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\manis-pocket.exe dist\manis-pocket.exe
+          Compress-Archive -Path dist\manis-pocket.exe -DestinationPath dist\ManisPocket-windows-x86_64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ManisPocket-Windows
+          path: dist/ManisPocket-windows-x86_64.zip
+          if-no-files-found: error
+
   build-android:
     name: Build Manis Pocket (Android)
     needs: version
@@ -202,7 +243,7 @@ jobs:
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) &&
       needs.version.outputs.publish == 'true'
-    needs: [version, build-macos, build-linux, build-android]
+    needs: [version, build-macos, build-linux, build-windows, build-android]
     runs-on: ubuntu-latest
     concurrency:
       group: publish-manis-pocket-releases
@@ -225,6 +266,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ManisPocket-linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: ManisPocket-Windows
       - uses: actions/download-artifact@v4
         with:
           name: ManisPocket-Android

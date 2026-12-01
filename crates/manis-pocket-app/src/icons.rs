@@ -52,9 +52,14 @@ fn load(bundle_id: &str) -> Option<Arc<RenderImage>> {
     macos::load_scaled(bundle_id, ICON_TEXTURE_SIZE).map(|(image, _, _)| image)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn load(bundle_id: &str) -> Option<Arc<RenderImage>> {
     crate::apps_linux::icon_for_app(bundle_id)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn load(_bundle_id: &str) -> Option<Arc<RenderImage>> {
+    None
 }
 
 /// The application's display name, for the filter bar tooltips.
@@ -131,7 +136,7 @@ pub fn write_png_to_pasteboard(bytes: &[u8]) -> bool {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn write_png_to_pasteboard(bytes: &[u8]) -> bool {
     use std::process::{Command, Stdio};
     // `wl-copy` is the Wayland-native way to publish an image selection.
@@ -150,6 +155,28 @@ pub fn write_png_to_pasteboard(bytes: &[u8]) -> bool {
             child.wait().map(|status| status.success())
         })
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn write_png_to_pasteboard(bytes: &[u8]) -> bool {
+    let Ok(img) = image::load_from_memory(bytes) else {
+        return false;
+    };
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let data = arboard::ImageData {
+        width: width as usize,
+        height: height as usize,
+        bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+    };
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_image(data))
+        .is_ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn write_png_to_pasteboard(_bytes: &[u8]) -> bool {
+    false
 }
 
 /// Bundle identifier of the frontmost application.

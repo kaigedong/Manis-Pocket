@@ -70,12 +70,13 @@ fun ScreenViewerDialog(
                 val urlStr = session.urls.getOrNull(activeIdx) ?: break
                 val started = System.currentTimeMillis()
                 try {
-                    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 1500
-                        readTimeout = 2500
-                        requestMethod = "GET"
-                        useCaches = false
-                    }
+                    val conn =
+                        (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 1500
+                            readTimeout = 2500
+                            requestMethod = "GET"
+                            useCaches = false
+                        }
                     val code = conn.responseCode
                     if (code == 410 || code == 403) {
                         conn.disconnect()

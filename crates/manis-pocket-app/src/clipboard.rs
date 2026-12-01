@@ -20,6 +20,7 @@ pub enum Copy {
     Image(Vec<u8>),
     /// One or more file URIs, newline separated, exactly as the clipboard
     /// offers them.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     File(String),
 }
 

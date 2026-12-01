@@ -247,8 +247,14 @@ private fun ChatDetailView(
                     }
                 },
                 title = {
+                    val headerTitle =
+                        if (conversation.isGroup) {
+                            "${conversation.title} (${conversation.memberPeerIds.size + 1})"
+                        } else {
+                            conversation.title
+                        }
                     Text(
-                        text = if (conversation.isGroup) "${conversation.title} (${conversation.memberPeerIds.size + 1})" else conversation.title,
+                        text = headerTitle,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )

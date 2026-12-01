@@ -431,7 +431,10 @@ class HistoryViewModel : ViewModel() {
         }
     }
 
-    fun togglePeerAutoConnect(peerId: String, currentEnabled: Boolean) {
+    fun togglePeerAutoConnect(
+        peerId: String,
+        currentEnabled: Boolean,
+    ) {
         val next = !currentEnabled
         viewModelScope.launch {
             try {
@@ -445,7 +448,10 @@ class HistoryViewModel : ViewModel() {
         }
     }
 
-    fun togglePeerTrustTier(peerId: String, currentTier: String) {
+    fun togglePeerTrustTier(
+        peerId: String,
+        currentTier: String,
+    ) {
         val nextTier = if (currentTier == "friend") "self_device" else "friend"
         viewModelScope.launch {
             try {
@@ -544,7 +550,11 @@ class HistoryViewModel : ViewModel() {
         }
     }
 
-    fun openDmWithPeer(peerId: String, displayName: String, onOpened: (() -> Unit)? = null) {
+    fun openDmWithPeer(
+        peerId: String,
+        displayName: String,
+        onOpened: (() -> Unit)? = null,
+    ) {
         viewModelScope.launch {
             val manager = core ?: return@launch
             try {
@@ -617,7 +627,10 @@ class HistoryViewModel : ViewModel() {
         }
     }
 
-    fun createGroup(title: String, memberPeerIds: List<String>) {
+    fun createGroup(
+        title: String,
+        memberPeerIds: List<String>,
+    ) {
         val cleanTitle = title.trim()
         if (cleanTitle.isEmpty() || memberPeerIds.isEmpty()) return
         viewModelScope.launch {
@@ -637,7 +650,10 @@ class HistoryViewModel : ViewModel() {
         }
     }
 
-    fun sendChatText(conversationId: String, body: String) {
+    fun sendChatText(
+        conversationId: String,
+        body: String,
+    ) {
         val clean = body.trim()
         if (clean.isEmpty()) return
         viewModelScope.launch {
@@ -655,7 +671,12 @@ class HistoryViewModel : ViewModel() {
         }
     }
 
-    fun sendChatFileUri(conversationId: String, uri: Uri, asNetworkShare: Boolean, readWrite: Boolean = false) {
+    fun sendChatFileUri(
+        conversationId: String,
+        uri: Uri,
+        asNetworkShare: Boolean,
+        readWrite: Boolean = false,
+    ) {
         val ctx = appContext ?: return
         val manager = core ?: return
         viewModelScope.launch {
@@ -679,7 +700,10 @@ class HistoryViewModel : ViewModel() {
         }
     }
 
-    private fun copyUriToSharedCache(context: Context, uri: Uri): File {
+    private fun copyUriToSharedCache(
+        context: Context,
+        uri: Uri,
+    ): File {
         var displayName = "shared-${System.currentTimeMillis()}"
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
@@ -737,7 +761,10 @@ class HistoryViewModel : ViewModel() {
         }
     }
 
-    fun toggleShareAccessMode(shareId: String, currentReadWrite: Boolean) {
+    fun toggleShareAccessMode(
+        shareId: String,
+        currentReadWrite: Boolean,
+    ) {
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
@@ -920,7 +947,10 @@ class HistoryViewModel : ViewModel() {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             var id = prefs.getString(KEY_DEVICE_ID, null)
             if (id == null) {
-                id = java.util.UUID.randomUUID().toString()
+                id =
+                    java.util.UUID
+                        .randomUUID()
+                        .toString()
                 prefs.edit().putString(KEY_DEVICE_ID, id).apply()
                 LogManager.i("Sync", "Created persistent device ID: $id")
             }
@@ -1052,8 +1082,7 @@ fun extractMultiaddrHost(multiaddr: String?): String? {
     return null
 }
 
-fun shortPeerId(peerId: String): String =
-    if (peerId.length <= 12) peerId else "${peerId.take(6)}…${peerId.takeLast(4)}"
+fun shortPeerId(peerId: String): String = if (peerId.length <= 12) peerId else "${peerId.take(6)}…${peerId.takeLast(4)}"
 
 fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
@@ -1064,7 +1093,7 @@ fun formatByteSize(bytes: Long): String {
         value /= 1024.0
         idx++
     }
-    return if (idx == 0) "${bytes} B" else String.format("%.1f %s", value, units[idx])
+    return if (idx == 0) "$bytes B" else String.format("%.1f %s", value, units[idx])
 }
 
 // ── ClipboardObserver UniFFI implementation ──────────────────────

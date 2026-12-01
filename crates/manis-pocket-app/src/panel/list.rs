@@ -28,13 +28,7 @@ pub(crate) struct HistoryList {
 }
 
 impl HistoryList {
-    pub(crate) fn replace_items(
-        &mut self,
-        items: Vec<ClipboardItem>,
-        pins_position: &str,
-        sort_by: &str,
-    ) {
-        let arranged = rows::arrange(items, pins_position, sort_by);
+    pub(crate) fn replace_arranged(&mut self, arranged: rows::Arranged) {
         self.pinned_count = arranged.pinned_count;
         self.items = arranged.items;
     }

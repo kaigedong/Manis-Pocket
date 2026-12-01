@@ -27,6 +27,9 @@ pub(crate) const FOOTER_HEIGHT: f32 = 74.0;
 /// Character budget standing in for `truncationMode(.middle)`.
 pub(crate) const TITLE_BUDGET: usize = 28;
 
+/// Width of the left vertical timeline rail beside the history list.
+pub(crate) const TIMELINE_RAIL_WIDTH: f32 = 52.0;
+
 /// Transparent margin around the card, so its shadow and rounded corners have
 /// somewhere to draw. The window is larger than the card by twice this.
 pub(crate) const PANEL_MARGIN: f32 = 8.0;

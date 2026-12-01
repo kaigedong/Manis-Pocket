@@ -9,11 +9,12 @@ use crate::*;
 mod list;
 mod metrics;
 pub(crate) mod preview_window;
+mod timeline;
 mod zoom;
 
 pub(crate) use list::HistoryList;
-pub(crate) use metrics::PANEL_MARGIN;
 use metrics::*;
+pub(crate) use metrics::{PANEL_MARGIN, TIMELINE_RAIL_WIDTH};
 
 /// Delay before opening the floating preview window from a closed state so
 /// fast vertical mouse movement across rows never flashes a window.
@@ -76,6 +77,13 @@ pub(crate) struct HistoryPanel {
     detail_loading: std::collections::HashSet<String>,
     /// Where the sidebar's picture was laid out.
     sidebar_probe: zoom::BoundsCell,
+    /// Shared scroll handle of the history list, read at paint time by the
+    /// left timeline rail so rendering never borrows `ListState`.
+    scroll_handle: gpui_kit::base::VirtualListScrollHandle,
+    /// Pre-computed chronological buckets & per-row timestamps for the left rail.
+    timeline: std::sync::Arc<timeline::TimelineIndex>,
+    /// Hover/scrub pointer state shared across frames for the timeline rail.
+    timeline_interaction: timeline::TimelineInteraction,
     /// Shared app updater state for the Manis-style top-bar update pill.
     updater: Option<Entity<updater::UpdateStore>>,
 }
@@ -102,6 +110,12 @@ impl HistoryPanel {
         // it only runs when the query or the history changes, so the first paint
         // has to start from the entries the panel was built with.
         let visible_count = arranged.items.len();
+        let timeline = std::sync::Arc::new(timeline::TimelineIndex::build(
+            &arranged.items,
+            &settings.sort_by,
+            false,
+            chrono::Local::now().fixed_offset(),
+        ));
         let panel_handle = cx.entity().downgrade();
         let list = cx.new(|cx| {
             ListState::new(
@@ -128,6 +142,7 @@ impl HistoryPanel {
             // behind after the keyboard moved the selection.
             .selectable(false)
         });
+        let scroll_handle = list.read(cx).scroll_handle().clone();
 
         // The macOS panel disappears as soon as it stops being the active
         // window. Guard on a first activation so startup cannot dismiss it.
@@ -207,6 +222,9 @@ impl HistoryPanel {
             detail_images: std::collections::HashMap::new(),
             detail_loading: std::collections::HashSet::new(),
             sidebar_probe: zoom::BoundsCell::default(),
+            scroll_handle,
+            timeline,
+            timeline_interaction: timeline::TimelineInteraction::default(),
             updater,
         }
     }
@@ -419,13 +437,21 @@ impl HistoryPanel {
         let pins_position = self.settings.pins_position.clone();
         let sort_by = self.settings.sort_by.clone();
         let searching = !query.trim().is_empty();
+        let arranged = rows::arrange(items, &pins_position, &sort_by);
         // Keep the panel's own view of the list: the render and the selection
         // resolve against these instead of reading the list entity.
-        self.visible_count = items.len();
+        self.visible_count = arranged.items.len();
+        self.timeline = std::sync::Arc::new(timeline::TimelineIndex::build(
+            &arranged.items,
+            &sort_by,
+            searching,
+            chrono::Local::now().fixed_offset(),
+        ));
+        self.timeline_interaction.reset_scrub();
         self.selected_id = self.list.update(cx, |state, cx| {
             let delegate = state.delegate_mut();
             delegate.highlights = highlights;
-            delegate.replace_items(items, &pins_position, &sort_by);
+            delegate.replace_arranged(arranged);
             // The full list opens with nothing highlighted, like the panel itself.
             // A search highlights its best match, so it is clear what enter takes.
             delegate.selected = searching
@@ -1056,7 +1082,7 @@ impl HistoryPanel {
             self.settings.window_width
         };
         size(
-            px(width as f32 + PANEL_MARGIN * 2.0),
+            px(width as f32 + TIMELINE_RAIL_WIDTH + PANEL_MARGIN * 2.0),
             px(height + PANEL_MARGIN * 2.0),
         )
     }
@@ -1240,7 +1266,38 @@ impl Render for HistoryPanel {
                                             .into_any_element()
                                     }))
                                     .children(self.render_app_filter(cx))
-                                    .child(div().flex_1().px_2().child(List::new(&self.list)))
+                                    .child(
+                                        h_flex()
+                                            .id("history-list-with-timeline")
+                                            .flex_1()
+                                            .min_h(px(0.0))
+                                            .on_hover(cx.listener(
+                                                |this, hovered: &bool, _window, cx| {
+                                                    if !*hovered
+                                                        && !this.timeline_interaction.is_scrubbing()
+                                                        && this.timeline_interaction.clear_hover()
+                                                    {
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .child(timeline::timeline_rail(
+                                                self.timeline.clone(),
+                                                self.scroll_handle.clone(),
+                                                self.timeline_interaction.clone(),
+                                                self.list.entity_id(),
+                                                cx.entity_id(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .h_full()
+                                                    .pl_1()
+                                                    .pr_2()
+                                                    .child(List::new(&self.list)),
+                                            ),
+                                    )
                                     .children(
                                         self.settings.show_footer.then(|| self.render_footer(cx)),
                                     )

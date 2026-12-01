@@ -29,7 +29,7 @@ mod sync_runtime;
 mod tray;
 mod updater;
 
-use panel::{HistoryPanel, PANEL_MARGIN, copy_entry_to_clipboard};
+use panel::{HistoryPanel, PANEL_MARGIN, TIMELINE_RAIL_WIDTH, copy_entry_to_clipboard};
 
 use chrono::Utc;
 use futures::StreamExt;
@@ -401,7 +401,7 @@ fn open_panel(cx: &mut App) {
 fn open_panel_at(cx: &mut App, anchor: Option<tray::TrayAnchor>) {
     let settings = settings::Settings::load(&storage_path());
     let panel = size(
-        px(settings.window_width as f32 + PANEL_MARGIN * 2.0),
+        px(settings.window_width as f32 + TIMELINE_RAIL_WIDTH + PANEL_MARGIN * 2.0),
         px(settings.window_height as f32 + PANEL_MARGIN * 2.0),
     );
     // Fill the icon cache before the first frame: loading it from the deferred

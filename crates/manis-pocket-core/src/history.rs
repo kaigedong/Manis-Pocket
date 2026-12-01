@@ -399,6 +399,17 @@ impl HistoryManager {
             .filter(|p| p.trust_tier.allows_clipboard_sync())
             .map(|p| p.peer_id.clone())
             .collect();
+        let initial_peer_routes: Vec<(String, Option<String>, Vec<String>, bool)> = paired_records
+            .iter()
+            .map(|p| {
+                (
+                    p.peer_id.clone(),
+                    p.last_good_addr.clone(),
+                    p.addresses.clone(),
+                    p.auto_connect,
+                )
+            })
+            .collect();
         let (engine, keypair_bytes) = SyncEngine::start(SyncEngineConfig {
             device_name,
             device_id,
@@ -406,6 +417,7 @@ impl HistoryManager {
             stored_keypair,
             initial_paired_peer_ids,
             initial_clipboard_peer_ids,
+            initial_peer_routes,
             clipboard_store: self.clipboard_state_path.clone(),
             storage: self.storage.clone(),
             downloads_dir: self.downloads_dir.clone(),
@@ -614,6 +626,9 @@ impl HistoryManager {
                     "isAdmin": peer.is_admin,
                     "isOnline": is_online,
                     "trustTier": peer.trust_tier.as_str(),
+                    "addresses": peer.addresses,
+                    "lastGoodAddr": peer.last_good_addr,
+                    "autoConnect": peer.auto_connect,
                 }))
                 .unwrap_or_default()
             })
@@ -712,6 +727,107 @@ impl HistoryManager {
             .lock()
             .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
         Ok(storage.get_peer_trust_tier(peer_id))
+    }
+
+    /// Bluetooth-style manual connect: clears manual disconnect pause and probes
+    /// all saved multi-NIC addresses of `peer_id` sequentially until one succeeds.
+    pub fn connect_peer(&self, peer_id: &str) -> Result<(), CoreError> {
+        let addresses = {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            storage
+                .get_paired_peers_with_trust()?
+                .into_iter()
+                .find(|p| p.peer_id == peer_id)
+                .map(|p| {
+                    let mut list = Vec::new();
+                    if let Some(last) = p.last_good_addr {
+                        list.push(last);
+                    }
+                    for addr in p.addresses {
+                        if !list.contains(&addr) {
+                            list.push(addr);
+                        }
+                    }
+                    list
+                })
+                .unwrap_or_default()
+        };
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.connect_peer(peer_id.to_string(), addresses);
+        }
+        Ok(())
+    }
+
+    /// Bluetooth-style manual disconnect: closes the P2P connection and pauses auto-reconnect
+    /// until the user clicks Connect again.
+    pub fn disconnect_peer(&self, peer_id: &str) -> Result<(), CoreError> {
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.disconnect_peer(peer_id.to_string());
+        }
+        Ok(())
+    }
+
+    /// Persists and applies whether `peer_id` auto-connects on startup and discovery.
+    pub fn set_peer_auto_connect(&self, peer_id: &str, enabled: bool) -> Result<(), CoreError> {
+        {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            storage.set_peer_auto_connect(peer_id, enabled)?;
+        }
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.set_peer_auto_connect(peer_id.to_string(), enabled);
+        }
+        Ok(())
+    }
+
+    /// Requests a serverless P2P direct screen-sharing stream from a paired `SelfDevice`.
+    /// Returns the newly generated `session_id`.
+    pub fn request_peer_screen_share(
+        &self,
+        peer_id: &str,
+        requester_name: &str,
+    ) -> Result<String, CoreError> {
+        if self.get_peer_trust_tier(peer_id)? != TrustTier::SelfDevice {
+            return Err(CoreError::InvalidArg {
+                msg: "出于安全隔离，仅支持连接「我的设备」的屏幕".to_string(),
+            });
+        }
+        let session_id = format!("scr:{}", uuid::Uuid::new_v4());
+        let guard = self
+            .sync_engine
+            .lock()
+            .map_err(|e| CoreError::Sync { msg: e.to_string() })?;
+        let Some(engine) = guard.as_ref() else {
+            return Err(CoreError::Sync {
+                msg: "请先开启设备同步后再发起屏幕共享".to_string(),
+            });
+        };
+        engine.request_screen_share(
+            peer_id.to_string(),
+            session_id.clone(),
+            requester_name.to_string(),
+        );
+        Ok(session_id)
+    }
+
+    /// Stops an active P2P screen-sharing session and notifies `peer_id` to revoke its token.
+    pub fn stop_screen_share(&self, session_id: &str, peer_id: Option<&str>) {
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.stop_screen_share(session_id.to_string(), peer_id.map(str::to_string));
+        }
     }
 
     /// Lists all direct and group conversations ordered by most recent activity first.

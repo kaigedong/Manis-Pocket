@@ -8,13 +8,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable};
 use manis_pocket_core::chat::{FileShare, TrustTier, format_byte_size};
 
 use crate::collab::{self, CollabCapabilities, KvmEdge, KvmRuntimeStatus, ScreenShareEngine};
 use crate::gpui::{
-    self, AnyElement, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    self, AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use crate::panel::HistoryPanel;
 use crate::panel::chat::{mount_webdav_url, open_remote_url, reveal_local_file};
@@ -254,14 +255,51 @@ pub(crate) fn render_tab_bar(
     bar.into_any_element()
 }
 
-/// Renders the `设备` tab with live paired devices, discovered LAN peers, and
-/// pending pairing requests in the inset-grouped `magpie` list style.
+/// View model passed into [`render_devices_tab`] from `HistoryPanel`.
+pub(crate) struct DevicesViewProps<'a> {
+    pub(crate) snapshot: &'a DeviceSnapshot,
+    pub(crate) settings: &'a Settings,
+    pub(crate) add_peer_input: &'a Entity<InputState>,
+    pub(crate) status_hint: Option<&'a str>,
+    pub(crate) scroll_handle: &'a ScrollHandle,
+}
+
+/// Renders the `设备` tab with Bluetooth-style connection lifecycle controls
+/// (manual connect/disconnect, auto-connect toggle, multi-NIC route book,
+/// add-by-IP for LAN/ZeroTier, trust-tier isolation, and delete/unpair).
 pub(crate) fn render_devices_tab(
-    snapshot: &DeviceSnapshot,
-    settings: &Settings,
+    props: DevicesViewProps<'_>,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
-    let mut content = v_flex().size_full().overflow_hidden();
+    let DevicesViewProps {
+        snapshot,
+        settings,
+        add_peer_input,
+        status_hint,
+        scroll_handle,
+    } = props;
+    let mut content = v_flex()
+        .id("devices-tab-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle);
+
+    if let Some(hint) = status_hint
+        && !hint.is_empty()
+    {
+        content = content.child(
+            div()
+                .w_full()
+                .px_3p5()
+                .py_1p5()
+                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.06))
+                .border_b_1()
+                .border_color(gpui::black().opacity(0.06))
+                .text_size(px(11.5))
+                .text_color(gpui::rgb(INK_PRIMARY))
+                .child(SharedString::from(hint.to_string())),
+        );
+    }
 
     // 1. Pending pairing requests (actionable inline).
     for request in &snapshot.pending {
@@ -374,113 +412,307 @@ pub(crate) fn render_devices_tab(
         move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
     ));
 
-    // 3. Paired devices (with trust-tier toggle + quick DM jump).
+    // 2.5. Inline add-device / add-friend bar (works across LAN & ZeroTier NICs).
+    content = content.child(
+        h_flex()
+            .w_full()
+            .px_3p5()
+            .py_2()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(gpui::black().opacity(0.06))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(Input::new(add_peer_input).xsmall().cleanable(true)),
+            )
+            .child(
+                div()
+                    .id("devices-add-peer-submit")
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(gpui::rgb(ACCENT_BLUE))
+                    .hover(|s| s.opacity(0.9))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(gpui::white())
+                    .child("添加直连")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit_add_peer_address(window, cx);
+                    })),
+            ),
+    );
+
+    // 3. Paired devices & friends (Bluetooth-style connect / disconnect / auto-connect / unpair).
     if !snapshot.paired.is_empty() {
-        content = content.child(section_label("已配对设备 · 点击身份标签可切换剪贴板隔离"));
+        content = content.child(section_label("已配对设备与好友 · 多网卡自动探测切换"));
         for peer in &snapshot.paired {
             let label = peer.label();
             let detail = peer.detail();
+            let all_hosts = peer.known_hosts();
+            let hosts_tip = if all_hosts.is_empty() {
+                format!("设备公钥 ID：{}", peer.peer_id)
+            } else {
+                format!(
+                    "已记录网卡（依次探测并自动更新）：\n{}",
+                    all_hosts.join("\n")
+                )
+            };
             let bars = if peer.is_online { 3 } else { 0 };
-            let is_friend = peer.trust_tier == manis_pocket_core::chat::TrustTier::Friend;
+            let is_friend = peer.trust_tier == TrustTier::Friend;
+            let is_online = peer.is_online;
+            let auto_connect = peer.auto_connect;
+
+            let conn_peer_id = peer.peer_id.clone();
+            let auto_peer_id = peer.peer_id.clone();
             let trust_peer_id = peer.peer_id.clone();
             let dm_peer_id = peer.peer_id.clone();
             let dm_peer_name = label.clone();
+            let screen_peer_id = peer.peer_id.clone();
+            let unpair_peer_id = peer.peer_id.clone();
+
+            let mut top_actions = h_flex().gap_1p5().items_center().child(
+                div()
+                    .id(SharedString::from(format!("peer-conn-{}", peer.peer_id)))
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .bg(if is_online {
+                        gpui::black().opacity(0.06)
+                    } else {
+                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                    })
+                    .text_color(if is_online {
+                        gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
+                    } else {
+                        gpui::white()
+                    })
+                    .child(if is_online { "断开" } else { "连接" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_online {
+                            this.disconnect_peer(conn_peer_id.clone(), cx);
+                        } else {
+                            this.connect_peer(conn_peer_id.clone(), cx);
+                        }
+                    })),
+            );
+
+            if !is_friend && is_online {
+                top_actions = top_actions.child(
+                    div()
+                        .id(SharedString::from(format!("peer-screen-{}", peer.peer_id)))
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .bg(gpui::rgb(ONLINE_GREEN).opacity(0.12))
+                        .text_color(gpui::rgb(0x1B7F37))
+                        .hover(|s| s.bg(gpui::rgb(ONLINE_GREEN).opacity(0.20)))
+                        .child("屏幕")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.connect_peer_screen(screen_peer_id.clone(), cx);
+                        })),
+                );
+            }
+
+            top_actions = top_actions.child(
+                div()
+                    .id(SharedString::from(format!("peer-chat-{}", peer.peer_id)))
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .bg(gpui::rgb(ACCENT_BLUE).opacity(0.10))
+                    .text_color(gpui::rgb(ACCENT_BLUE))
+                    .hover(|s| s.bg(gpui::rgb(ACCENT_BLUE).opacity(0.18)))
+                    .child("对话")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_dm_with_peer(
+                            dm_peer_id.clone(),
+                            dm_peer_name.clone(),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
 
             content = content.child(
-                h_flex()
+                v_flex()
                     .w_full()
                     .px_3p5()
-                    .py_2p5()
-                    .gap_2()
-                    .items_center()
+                    .py_2()
+                    .gap_1p5()
                     .border_b_1()
                     .border_color(gpui::black().opacity(0.06))
-                    .hover(|style| style.bg(gpui::black().opacity(0.025)))
+                    .hover(|style| style.bg(gpui::black().opacity(0.02)))
                     .child(
-                        div()
-                            .flex()
+                        h_flex()
+                            .w_full()
+                            .gap_2()
                             .items_center()
-                            .justify_center()
-                            .size(px(24.0))
-                            .rounded(px(6.0))
-                            .bg(gpui::black().opacity(0.05))
-                            .text_color(gpui::rgb(INK_PRIMARY))
-                            .child(Icon::new(IconName::Monitor).xsmall()),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(0.0))
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.0))
+                                    .rounded(px(6.0))
+                                    .bg(if is_online {
+                                        gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.12)
+                                    } else {
+                                        gpui::black().opacity(0.05)
+                                    })
+                                    .text_color(if is_online {
+                                        gpui::Hsla::from(gpui::rgb(0x1B7F37))
+                                    } else {
+                                        gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
+                                    })
+                                    .child(Icon::new(IconName::Monitor).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
                                     .truncate()
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(gpui::rgb(INK_PRIMARY))
                                     .child(SharedString::from(label)),
                             )
+                            .child(signal_bars(bars))
+                            .child(top_actions),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pl(px(32.0))
+                            .gap_1p5()
+                            .items_center()
+                            .justify_between()
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("peer-nic-{}", peer.peer_id)))
+                                    .flex_1()
+                                    .min_w(px(0.0))
                                     .truncate()
                                     .text_size(px(11.0))
                                     .text_color(gpui::rgb(INK_SUBTLE))
+                                    .tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(
+                                            hosts_tip.clone(),
+                                        )
+                                        .build(window, cx)
+                                    })
                                     .child(SharedString::from(detail)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "peer-trust-{}",
+                                                peer.peer_id
+                                            )))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .bg(if is_friend {
+                                                gpui::rgb(0xFF9F0A).opacity(0.14)
+                                            } else {
+                                                gpui::rgb(ONLINE_GREEN).opacity(0.12)
+                                            })
+                                            .text_color(if is_friend {
+                                                gpui::rgb(0xB25000)
+                                            } else {
+                                                gpui::rgb(0x1B7F37)
+                                            })
+                                            .tooltip(move |window, cx| {
+                                                let tip = if is_friend {
+                                                    "好友模式：仅对话与文件，剪贴板/屏幕已隔离（点击切换为自用设备）"
+                                                } else {
+                                                    "自用设备：自动同步剪贴板 + KVM/屏幕（点击切换为好友隔离）"
+                                                };
+                                                gpui_kit::component::tooltip::Tooltip::new(tip)
+                                                    .build(window, cx)
+                                            })
+                                            .child(peer.trust_label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_peer_trust_tier(
+                                                    trust_peer_id.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "peer-auto-{}",
+                                                peer.peer_id
+                                            )))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .bg(if auto_connect {
+                                                gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                                                    .opacity(0.10)
+                                            } else {
+                                                gpui::black().opacity(0.05)
+                                            })
+                                            .text_color(if auto_connect {
+                                                gpui::rgb(ACCENT_BLUE)
+                                            } else {
+                                                gpui::rgb(INK_SUBTLE)
+                                            })
+                                            .child(if auto_connect {
+                                                "自动连:开"
+                                            } else {
+                                                "自动连:关"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_peer_auto_connect(
+                                                    auto_peer_id.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "peer-del-{}",
+                                                peer.peer_id
+                                            )))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .bg(gpui::black().opacity(0.045))
+                                            .hover(|s| s.bg(gpui::rgb(0xDC2626).opacity(0.14)))
+                                            .text_color(gpui::rgb(INK_MUTED))
+                                            .child("删除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.unpair_peer(unpair_peer_id.clone(), cx);
+                                            })),
+                                    ),
                             ),
-                    )
-                    .child(signal_bars(bars))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("peer-trust-{}", peer.peer_id)))
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .bg(if is_friend {
-                                gpui::rgb(0xFF9F0A).opacity(0.14)
-                            } else {
-                                gpui::rgb(ONLINE_GREEN).opacity(0.12)
-                            })
-                            .text_color(if is_friend {
-                                gpui::rgb(0xB25000)
-                            } else {
-                                gpui::rgb(0x1B7F37)
-                            })
-                            .tooltip(move |window, cx| {
-                                let tip = if is_friend {
-                                    "好友模式：仅对话与文件，剪贴板已隔离（点击切换为自用设备）"
-                                } else {
-                                    "自用设备：自动同步剪贴板 + 对话与文件（点击切换为好友隔离）"
-                                };
-                                gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
-                            })
-                            .child(peer.trust_label())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_peer_trust_tier(trust_peer_id.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("peer-chat-{}", peer.peer_id)))
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .bg(gpui::rgb(ACCENT_BLUE).opacity(0.10))
-                            .text_color(gpui::rgb(ACCENT_BLUE))
-                            .hover(|s| s.bg(gpui::rgb(ACCENT_BLUE).opacity(0.18)))
-                            .child("对话")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_dm_with_peer(
-                                    dm_peer_id.clone(),
-                                    dm_peer_name.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })),
                     ),
             );
         }
@@ -878,7 +1110,8 @@ fn render_kvm_section(
     } else {
         for peer in self_peers {
             let current_edge = edges.get(&peer.peer_id).copied().unwrap_or_default();
-            let host = crate::sync_runtime::peer_lan_host(&peer.peer_id);
+            let host =
+                crate::sync_runtime::peer_lan_host(&peer.peer_id).or_else(|| peer.preferred_host());
             let subtitle = match &host {
                 Some(ip) => format!("{} · {ip}", peer.label()),
                 None => format!("{} · 等待局域网地址", peer.label()),
@@ -954,7 +1187,6 @@ fn render_screen_share_section(
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
     let preferred = collab::load_screen_engine(settings);
-    let resolved = caps.resolve_engine(preferred);
     let self_peers: Vec<&PairedPeer> = snapshot
         .paired
         .iter()
@@ -964,12 +1196,7 @@ fn render_screen_share_section(
     let mut engine_pills = h_flex().gap_1();
     for engine in ScreenShareEngine::ALL {
         let selected = engine == preferred;
-        let available = match engine {
-            ScreenShareEngine::Auto => true,
-            ScreenShareEngine::RustDesk => caps.rustdesk_bin.is_some(),
-            ScreenShareEngine::Moonlight => caps.moonlight_bin.is_some(),
-            ScreenShareEngine::Vnc => caps.vnc_supported,
-        };
+        let available = caps.is_available(engine);
         engine_pills = engine_pills.child(
             div()
                 .id(SharedString::from(format!(
@@ -1001,6 +1228,13 @@ fn render_screen_share_section(
         );
     }
 
+    let engine_subtitle = match preferred {
+        ScreenShareEngine::NativeP2p => "无中转服务器 · P2P 多网卡直连（LAN / ZeroTier）",
+        ScreenShareEngine::Vnc => "可选直连外部客户端 · 系统 VNC",
+        ScreenShareEngine::Moonlight => "可选直连外部客户端 · Moonlight",
+        ScreenShareEngine::RustDesk => "可选直连外部客户端 · RustDesk 直连 IP",
+    };
+
     let mut box_el = v_flex().w_full().pb_2().child(
         h_flex()
             .w_full()
@@ -1028,16 +1262,13 @@ fn render_screen_share_section(
                             .text_size(px(12.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(gpui::rgb(INK_PRIMARY))
-                            .child("免填 IP 一键远控"),
+                            .child("免中转服务器 · 屏幕共享"),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(gpui::rgb(INK_SUBTLE))
-                            .child(SharedString::from(format!(
-                                "当前引擎：{}",
-                                resolved.label()
-                            ))),
+                            .child(engine_subtitle),
                     ),
             )
             .child(engine_pills),
@@ -1050,16 +1281,24 @@ fn render_screen_share_section(
                 .pb_2()
                 .text_size(px(11.5))
                 .text_color(gpui::rgb(INK_SUBTLE))
-                .child("配对「我的设备」后可一键拉起远程屏幕（自动填入局域网 IP）。"),
+                .child("配对「自用设备」后可一键 P2P 直连远程屏幕（无需任何中转服务器）。"),
         );
     } else {
         for peer in self_peers {
-            let host = crate::sync_runtime::peer_lan_host(&peer.peer_id);
+            let host =
+                crate::sync_runtime::peer_lan_host(&peer.peer_id).or_else(|| peer.preferred_host());
             let peer_id = peer.peer_id.clone();
             let peer_name = peer.label();
             let detail = match &host {
-                Some(ip) => format!("{peer_name} · {ip}"),
-                None => format!("{peer_name} · 未发现局域网 IP"),
+                Some(ip) if peer.is_online => format!("{peer_name} · 已连接 ({ip})"),
+                Some(ip) => format!("{peer_name} · 未连接 ({ip})"),
+                None if peer.is_online => format!("{peer_name} · 已连接"),
+                None => format!("{peer_name} · 未连接"),
+            };
+            let primary = if preferred == ScreenShareEngine::NativeP2p {
+                peer.is_online
+            } else {
+                host.is_some()
             };
             box_el = box_el.child(
                 h_flex()
@@ -1080,8 +1319,8 @@ fn render_screen_share_section(
                     )
                     .child(share_row_btn(
                         format!("screen-connect-{}", peer.peer_id),
-                        "连接屏幕",
-                        host.is_some(),
+                        "直连屏幕",
+                        primary,
                         cx.listener(move |this, _, _, cx| {
                             this.connect_peer_screen(peer_id.clone(), cx);
                         }),
@@ -1538,12 +1777,18 @@ mod tests {
                 display_name: "Mac mini".into(),
                 is_online: true,
                 trust_tier: manis_pocket_core::chat::TrustTier::SelfDevice,
+                addresses: vec!["/ip4/192.168.3.10/tcp/31774".into()],
+                last_good_addr: Some("/ip4/192.168.3.10/tcp/31774".into()),
+                auto_connect: true,
             },
             PairedPeer {
                 peer_id: "peer-2".into(),
                 display_name: "Omarchy2".into(),
                 is_online: false,
                 trust_tier: manis_pocket_core::chat::TrustTier::Friend,
+                addresses: vec!["/ip4/10.147.20.140/tcp/31774".into()],
+                last_good_addr: None,
+                auto_connect: false,
             },
         ];
         let discovered = vec![

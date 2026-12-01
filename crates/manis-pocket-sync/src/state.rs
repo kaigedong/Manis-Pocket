@@ -138,6 +138,48 @@ pub enum SyncCommand {
         conversation_id: String,
         access_mode: String,
     },
+    /// Bluetooth-style manual connect: clears manual-disconnect pause and probes
+    /// all known NICs sequentially until one succeeds.
+    ConnectPeer {
+        peer_id: String,
+        addresses: Vec<String>,
+    },
+    /// Bluetooth-style manual disconnect: closes the libp2p link and pauses
+    /// automatic reconnect until the user connects again.
+    DisconnectPeer {
+        peer_id: String,
+    },
+    /// Controls whether a paired peer auto-reconnects when offline.
+    SetPeerAutoConnect {
+        peer_id: String,
+        enabled: bool,
+    },
+    /// Seeds or refreshes a peer's saved multi-NIC address book.
+    UpdatePeerAddresses {
+        peer_id: String,
+        addresses: Vec<String>,
+    },
+    /// Requests a serverless P2P screen-sharing session from a paired `SelfDevice`.
+    RequestScreenShare {
+        peer_id: String,
+        session_id: String,
+        requester_name: String,
+    },
+    /// Responds to a screen-share request with direct multi-NIC token URLs (zero server layer).
+    SendScreenShareOffer {
+        peer_id: String,
+        session_id: String,
+        host_name: String,
+        urls: Vec<String>,
+        width: u32,
+        height: u32,
+        fps: u8,
+    },
+    /// Stops an active P2P screen-sharing session on both sides.
+    StopScreenShare {
+        peer_id: String,
+        session_id: String,
+    },
     /// Send a file chunk to a peer.
     SendFileChunk {
         peer_id: String,

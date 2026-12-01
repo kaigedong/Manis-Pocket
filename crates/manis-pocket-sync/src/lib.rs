@@ -8,7 +8,8 @@ pub mod types;
 
 pub use error::ErrorCode;
 pub use share_server::{
-    ShareGrant, ShareRegistry, ShareServer, build_share_url, configured_share_port,
+    ScreenGrant, ShareGrant, ShareRegistry, ShareServer, build_screen_url, build_share_url,
+    configured_share_port,
 };
 pub use state::{SharedState, SyncCommand, SyncState};
 pub use types::*;

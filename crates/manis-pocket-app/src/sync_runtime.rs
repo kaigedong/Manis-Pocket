@@ -29,6 +29,18 @@ pub enum SyncNotice {
     ChatUpdated {
         conversation_id: Option<String>,
     },
+    /// Serverless direct P2P screen-share offer received from a `SelfDevice` peer.
+    ScreenShareOffered {
+        peer_id: String,
+        session_id: String,
+        host_name: String,
+        urls: Vec<String>,
+        fps: u8,
+    },
+    /// Active P2P screen-share session was stopped by the remote host.
+    ScreenShareStopped {
+        session_id: String,
+    },
     PairingRequest {
         peer_id: String,
         display_name: String,
@@ -385,17 +397,41 @@ pub fn start(
     tx: UnboundedSender<SyncNotice>,
 ) -> bool {
     let chat_tx = tx.clone();
-    history.set_chat_listener(Arc::new(move |event| {
-        let conversation_id = match event {
-            ChatSyncEvent::MessageReceived {
-                conversation_id, ..
-            }
-            | ChatSyncEvent::GroupSynced { conversation_id } => Some(conversation_id),
-            ChatSyncEvent::DeliveryUpdated { .. }
-            | ChatSyncEvent::TransferUpdated { .. }
-            | ChatSyncEvent::ShareUpdated { .. } => None,
-        };
-        let _ = chat_tx.unbounded_send(SyncNotice::ChatUpdated { conversation_id });
+    history.set_chat_listener(Arc::new(move |event| match event {
+        ChatSyncEvent::MessageReceived {
+            conversation_id, ..
+        }
+        | ChatSyncEvent::GroupSynced { conversation_id } => {
+            let _ = chat_tx.unbounded_send(SyncNotice::ChatUpdated {
+                conversation_id: Some(conversation_id),
+            });
+        }
+        ChatSyncEvent::DeliveryUpdated { .. }
+        | ChatSyncEvent::TransferUpdated { .. }
+        | ChatSyncEvent::ShareUpdated { .. } => {
+            let _ = chat_tx.unbounded_send(SyncNotice::ChatUpdated {
+                conversation_id: None,
+            });
+        }
+        ChatSyncEvent::ScreenShareOffered {
+            peer_id,
+            session_id,
+            host_name,
+            urls,
+            fps,
+            ..
+        } => {
+            let _ = chat_tx.unbounded_send(SyncNotice::ScreenShareOffered {
+                peer_id,
+                session_id,
+                host_name,
+                urls,
+                fps,
+            });
+        }
+        ChatSyncEvent::ScreenShareStopped { session_id } => {
+            let _ = chat_tx.unbounded_send(SyncNotice::ScreenShareStopped { session_id });
+        }
     }));
 
     let observer = Arc::new(AppObserver {

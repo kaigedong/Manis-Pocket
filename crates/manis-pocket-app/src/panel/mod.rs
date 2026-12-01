@@ -10,6 +10,7 @@ mod chat;
 mod list;
 mod metrics;
 pub(crate) mod preview_window;
+pub(crate) mod screen_window;
 mod tabs;
 mod timeline;
 mod zoom;
@@ -99,6 +100,8 @@ pub(crate) struct HistoryPanel {
     chat_input: Entity<InputState>,
     /// Group-name text box inside the inline `+ 拉群` drawer.
     group_name_input: Entity<InputState>,
+    /// Inline address input inside the `设备` tab for adding a LAN / ZeroTier device directly.
+    add_peer_input: Entity<InputState>,
     /// Cached DM and group conversations ordered by most recent activity.
     conversations: Vec<manis_pocket_core::chat::Conversation>,
     /// Currently selected conversation ID in the `对话` tab.
@@ -119,10 +122,14 @@ pub(crate) struct HistoryPanel {
     chat_scroll_handle: gpui::ScrollHandle,
     /// Scroll handle for the `共享` tab center.
     shares_scroll_handle: gpui::ScrollHandle,
+    /// Scroll handle for the `设备` tab.
+    devices_scroll_handle: gpui::ScrollHandle,
     /// Detected Phase 4 sidecar capabilities (`lan-mouse`, `RustDesk`, `Moonlight`, `VNC`).
     collab_caps: crate::collab::CollabCapabilities,
     /// Brief feedback banner inside the `共享` tab (KVM / screen-share actions).
     collab_status_hint: Option<String>,
+    /// Brief feedback banner inside the `设备` tab (connect / disconnect / add-peer).
+    device_status_hint: Option<String>,
     /// Brief feedback banner above the composer (e.g. file send error or link copied).
     chat_status_hint: Option<String>,
     /// Temporarily disables popup auto-dismiss while a native file picker is open.
@@ -156,6 +163,11 @@ impl HistoryPanel {
         let group_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(SharedString::from("输入群聊名称，例如：设计联调群"))
+        });
+        let add_peer_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(SharedString::from(
+                "输入对端 IP（如 192.168.3.12 或 10.147.20.140）",
+            ))
         });
         let suppress_popup_blur = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pins_position = settings.pins_position.clone();
@@ -272,6 +284,17 @@ impl HistoryPanel {
         )
         .detach();
 
+        cx.subscribe_in(
+            &add_peer_input,
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_add_peer_address(window, cx);
+                }
+            },
+        )
+        .detach();
+
         let updater = updater::entity(cx);
         if let Some(store) = &updater {
             cx.observe(store, |_, _, cx| cx.notify()).detach();
@@ -325,6 +348,7 @@ impl HistoryPanel {
             updater,
             chat_input,
             group_name_input,
+            add_peer_input,
             conversations,
             active_conversation_id,
             chat_messages,
@@ -335,8 +359,10 @@ impl HistoryPanel {
             share_draft_mode: manis_pocket_core::chat::ShareAccessMode::ReadOnly,
             chat_scroll_handle: gpui::ScrollHandle::new(),
             shares_scroll_handle: gpui::ScrollHandle::new(),
+            devices_scroll_handle: gpui::ScrollHandle::new(),
             collab_caps: crate::collab::CollabCapabilities::detect(),
             collab_status_hint: None,
+            device_status_hint: None,
             chat_status_hint: None,
             suppress_popup_blur,
         }
@@ -413,6 +439,88 @@ impl HistoryPanel {
             eprintln!("failed to update peer trust tier: {err:?}");
         }
         self.device_snapshot = load_device_snapshot(&self.history);
+        cx.notify();
+    }
+
+    /// Bluetooth-style manual connect: clears manual disconnect pause and probes
+    /// every saved network interface (LAN / ZeroTier) one by one until one succeeds.
+    pub(crate) fn connect_peer(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        match self.history.connect_peer(&peer_id) {
+            Ok(()) => {
+                self.device_status_hint =
+                    Some("正在按多网卡路由表依次尝试连接（LAN / ZeroTier）…".to_string());
+            }
+            Err(err) => {
+                self.device_status_hint = Some(format!("发起连接失败：{err:?}"));
+            }
+        }
+        self.device_snapshot = load_device_snapshot(&self.history);
+        cx.notify();
+    }
+
+    /// Bluetooth-style manual disconnect: closes the P2P session and pauses automatic
+    /// reconnection until the user clicks「连接」again.
+    pub(crate) fn disconnect_peer(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        match self.history.disconnect_peer(&peer_id) {
+            Ok(()) => {
+                self.device_status_hint =
+                    Some("已手动断开连接（点击「连接」可重新接入）".to_string());
+            }
+            Err(err) => {
+                self.device_status_hint = Some(format!("断开连接失败：{err:?}"));
+            }
+        }
+        self.device_snapshot = load_device_snapshot(&self.history);
+        cx.notify();
+    }
+
+    /// Persists and applies whether `peer_id` automatically reconnects like a paired Bluetooth device.
+    pub(crate) fn toggle_peer_auto_connect(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        let current = self
+            .device_snapshot
+            .paired
+            .iter()
+            .find(|p| p.peer_id == peer_id)
+            .map(|p| p.auto_connect)
+            .unwrap_or(true);
+        let next = !current;
+        match self.history.set_peer_auto_connect(&peer_id, next) {
+            Ok(()) => {
+                self.device_status_hint = Some(if next {
+                    "已开启该设备的自动连接".to_string()
+                } else {
+                    "已关闭自动连接（后续仅在手动点击「连接」时接入）".to_string()
+                });
+            }
+            Err(err) => {
+                self.device_status_hint = Some(format!("更新自动连接设置失败：{err:?}"));
+            }
+        }
+        self.device_snapshot = load_device_snapshot(&self.history);
+        cx.notify();
+    }
+
+    /// Forgets/deletes a paired device or friend and immediately disconnects it.
+    pub(crate) fn unpair_peer(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        self.history.unpair(peer_id);
+        self.device_status_hint = Some("已删除该设备 / 好友并断开连接".to_string());
+        self.device_snapshot = load_device_snapshot(&self.history);
+        cx.notify();
+    }
+
+    /// Dials a manually entered IP / IP:port / multiaddr (e.g. ZeroTier `10.147.20.140`) to add a device.
+    pub(crate) fn submit_add_peer_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.add_peer_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        self.history.sync_add_peer_address(raw.clone());
+        self.add_peer_input.update(cx, |input, cx| {
+            input.set_value(SharedString::from(""), window, cx);
+        });
+        self.device_status_hint = Some(format!(
+            "正在直连 {raw}… 对端响应后将出现在「附近发现」中可点击配对"
+        ));
         cx.notify();
     }
 
@@ -745,7 +853,7 @@ impl HistoryPanel {
             .iter()
             .map(|peer| crate::collab::KvmPeerEntry {
                 display_name: peer.label(),
-                host: sync_runtime::peer_lan_host(&peer.peer_id),
+                host: sync_runtime::peer_lan_host(&peer.peer_id).or_else(|| peer.preferred_host()),
                 edge: edges.get(&peer.peer_id).copied().unwrap_or_default(),
                 is_self_device: peer.trust_tier == manis_pocket_core::chat::TrustTier::SelfDevice,
             })
@@ -811,25 +919,68 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    /// One-click remote display connection to a paired `SelfDevice` using its discovered LAN IP.
+    /// One-click serverless remote display connection to a paired `SelfDevice`.
+    ///
+    /// With the default `NativeP2p` engine, requests a direct P2P frame stream over
+    /// libp2p with zero intermediate rendezvous/relay servers.
     pub(crate) fn connect_peer_screen(&mut self, peer_id: String, cx: &mut Context<Self>) {
         self.collab_caps = crate::collab::CollabCapabilities::detect();
-        let is_self = self.device_snapshot.paired.iter().any(|p| {
-            p.peer_id == peer_id && p.trust_tier == manis_pocket_core::chat::TrustTier::SelfDevice
-        });
-        if !is_self {
-            self.collab_status_hint =
-                Some("出于安全隔离，仅支持连接「我的设备」的屏幕".to_string());
-            cx.notify();
-            return;
-        }
-        let Some(host) = sync_runtime::peer_lan_host(&peer_id) else {
-            self.collab_status_hint =
-                Some("暂未获取到该设备的局域网 IP，请先确保设备在线".to_string());
+        let peer_opt = self
+            .device_snapshot
+            .paired
+            .iter()
+            .find(|p| p.peer_id == peer_id)
+            .cloned();
+        let Some(peer) = peer_opt else {
+            self.collab_status_hint = Some("未找到该配对设备".to_string());
             cx.notify();
             return;
         };
+        if peer.trust_tier != manis_pocket_core::chat::TrustTier::SelfDevice {
+            let msg = "出于安全隔离，仅支持连接「自用设备」的屏幕".to_string();
+            self.collab_status_hint = Some(msg.clone());
+            self.device_status_hint = Some(msg);
+            cx.notify();
+            return;
+        }
         let preferred = crate::collab::load_screen_engine(&self.settings);
+        if preferred == crate::collab::ScreenShareEngine::NativeP2p {
+            if !peer.is_online {
+                let msg = "设备当前未连接，请先在「设备」页点击「连接」后再直连屏幕".to_string();
+                self.collab_status_hint = Some(msg.clone());
+                self.device_status_hint = Some(msg);
+                cx.notify();
+                return;
+            }
+            match self
+                .history
+                .request_peer_screen_share(&peer_id, &self.settings.sync_device_name)
+            {
+                Ok(_) => {
+                    let msg = format!(
+                        "已通过 P2P 直连向「{}」请求屏幕画面（无中转服务器）…",
+                        peer.label()
+                    );
+                    self.collab_status_hint = Some(msg.clone());
+                    self.device_status_hint = Some(msg);
+                }
+                Err(err) => {
+                    let msg = format!("发起 P2P 屏幕共享失败：{err:?}");
+                    self.collab_status_hint = Some(msg.clone());
+                    self.device_status_hint = Some(msg);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(host) = sync_runtime::peer_lan_host(&peer_id).or_else(|| peer.preferred_host())
+        else {
+            self.collab_status_hint =
+                Some("暂未获取到该设备的直连 IP，请先确保设备在线".to_string());
+            cx.notify();
+            return;
+        };
         match crate::collab::launch_screen_share(&host, preferred, &self.collab_caps) {
             Ok(msg) => self.collab_status_hint = Some(msg),
             Err(err) => self.collab_status_hint = Some(err),
@@ -923,6 +1074,34 @@ impl HistoryPanel {
                 if viewing_chat {
                     self.chat_scroll_handle.scroll_to_bottom();
                 }
+                cx.notify();
+            }
+            sync_runtime::SyncNotice::ScreenShareOffered {
+                peer_id,
+                session_id,
+                host_name,
+                urls,
+                fps,
+            } => {
+                let hint = format!("已建立与「{host_name}」的 P2P 屏幕直连（无中转服务器）");
+                self.collab_status_hint = Some(hint.clone());
+                self.device_status_hint = Some(hint);
+                screen_window::open(
+                    screen_window::ScreenViewerRequest {
+                        peer_id,
+                        session_id,
+                        host_name,
+                        urls,
+                        fps,
+                        history: self.history.clone(),
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            sync_runtime::SyncNotice::ScreenShareStopped { session_id } => {
+                screen_window::close(Some(&session_id), cx);
+                self.collab_status_hint = Some("远程屏幕共享已断开".to_string());
                 cx.notify();
             }
         }
@@ -1916,9 +2095,16 @@ impl Render for HistoryPanel {
                     cx,
                 )
             }
-            PanelTab::Devices => {
-                tabs::render_devices_tab(&self.device_snapshot, &self.settings, cx)
-            }
+            PanelTab::Devices => tabs::render_devices_tab(
+                tabs::DevicesViewProps {
+                    snapshot: &self.device_snapshot,
+                    settings: &self.settings,
+                    add_peer_input: &self.add_peer_input,
+                    status_hint: self.device_status_hint.as_deref(),
+                    scroll_handle: &self.devices_scroll_handle,
+                },
+                cx,
+            ),
         };
 
         let mut shell = div()

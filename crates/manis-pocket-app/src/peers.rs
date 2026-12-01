@@ -13,6 +13,9 @@ pub(crate) struct PairedPeer {
     pub(crate) display_name: String,
     pub(crate) is_online: bool,
     pub(crate) trust_tier: TrustTier,
+    pub(crate) addresses: Vec<String>,
+    pub(crate) last_good_addr: Option<String>,
+    pub(crate) auto_connect: bool,
 }
 
 impl PairedPeer {
@@ -29,6 +32,25 @@ impl PairedPeer {
             .and_then(|v| v.as_str())
             .map(TrustTier::parse)
             .unwrap_or(TrustTier::SelfDevice);
+        let addresses = value
+            .get("addresses")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let last_good_addr = value
+            .get("lastGoodAddr")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let auto_connect = value
+            .get("autoConnect")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
         Some(Self {
             peer_id,
             display_name: value
@@ -41,6 +63,9 @@ impl PairedPeer {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
             trust_tier,
+            addresses,
+            last_good_addr,
+            auto_connect,
         })
     }
 
@@ -63,11 +88,53 @@ impl PairedPeer {
         }
     }
 
-    /// The line under the name: state and a way to tell two peers apart.
-    pub(crate) fn detail(&self) -> String {
-        let state = if self.is_online { "在线" } else { "离线" };
-        format!("{state} · {}", short_peer_id(&self.peer_id))
+    /// Extracts all unique IPv4/host strings from this peer's persisted multi-NIC route book,
+    /// placing `last_good_addr` first.
+    pub(crate) fn known_hosts(&self) -> Vec<String> {
+        let mut hosts = Vec::new();
+        for raw in self.last_good_addr.iter().chain(self.addresses.iter()) {
+            if let Some(ip) = extract_ip_from_multiaddr(raw)
+                && !hosts.contains(&ip)
+            {
+                hosts.push(ip);
+            }
+        }
+        hosts
     }
+
+    /// Best known reachable host (preferring `last_good_addr`, then saved multi-NICs).
+    pub(crate) fn preferred_host(&self) -> Option<String> {
+        self.known_hosts().into_iter().next()
+    }
+
+    /// The line under the name: connection state, active NIC IP, and NIC count.
+    pub(crate) fn detail(&self) -> String {
+        let state = if self.is_online {
+            "已连接"
+        } else {
+            "未连接"
+        };
+        let hosts = self.known_hosts();
+        match hosts.as_slice() {
+            [] => format!("{state} · {}", short_peer_id(&self.peer_id)),
+            [only] => format!("{state} · {only}"),
+            [first, ..] => format!("{state} · {first} (+{} 网卡)", hosts.len() - 1),
+        }
+    }
+}
+
+/// Extracts an IPv4 or IPv6 host string from a libp2p multiaddr such as `/ip4/192.168.3.12/tcp/31774`.
+pub(crate) fn extract_ip_from_multiaddr(addr: &str) -> Option<String> {
+    let mut parts = addr.split('/').filter(|s| !s.is_empty());
+    while let Some(seg) = parts.next() {
+        if seg == "ip4" || seg == "ip6" || seg == "dns4" {
+            let host = parts.next()?.trim();
+            if !host.is_empty() && host != "0.0.0.0" && host != "::" {
+                return Some(host.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// The first and last few characters of a peer id: long enough to tell devices
@@ -95,7 +162,8 @@ mod tests {
         let peer = PairedPeer::from_json(&json("12D3KooWAbCdEfGhIjKlMnOp", "Mac mini", true))
             .expect("parse");
         assert_eq!(peer.label(), "Mac mini");
-        assert_eq!(peer.detail(), "在线 · 12D3Ko…MnOp");
+        assert_eq!(peer.detail(), "已连接 · 12D3Ko…MnOp");
+        assert!(peer.auto_connect);
     }
 
     #[test]
@@ -103,7 +171,19 @@ mod tests {
         let peer =
             PairedPeer::from_json(&json("12D3KooWAbCdEfGhIjKlMnOp", "", false)).expect("parse");
         assert_eq!(peer.label(), "12D3Ko…MnOp");
-        assert!(peer.detail().starts_with("离线"));
+        assert!(peer.detail().starts_with("未连接"));
+    }
+
+    #[test]
+    fn multi_nic_routes_and_auto_connect_round_trip() {
+        let peer = PairedPeer::from_json(
+            r#"{"peerId":"12D3KooWMultiNic","displayName":"Omarchy2","isAdmin":false,"isOnline":true,"trustTier":"self_device","lastGoodAddr":"/ip4/192.168.3.12/tcp/31774","addresses":["/ip4/192.168.3.12/tcp/31774","/ip4/10.147.20.140/tcp/31774"],"autoConnect":false}"#,
+        )
+        .expect("parse multi-nic");
+        assert!(!peer.auto_connect);
+        assert_eq!(peer.preferred_host().as_deref(), Some("192.168.3.12"));
+        assert_eq!(peer.known_hosts(), vec!["192.168.3.12", "10.147.20.140"]);
+        assert_eq!(peer.detail(), "已连接 · 192.168.3.12 (+1 网卡)");
     }
 
     #[test]

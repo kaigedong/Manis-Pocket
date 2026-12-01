@@ -48,10 +48,31 @@ pub struct ShareGrant {
     pub revoked: bool,
 }
 
-/// Thread-safe registry of live share grants shared between [`ShareServer`] and callers.
+/// An active serverless P2P screen-sharing session grant.
+#[derive(Clone, Debug)]
+pub struct ScreenGrant {
+    /// Stable session identifier (`scr:<uuid>`).
+    pub session_id: String,
+    /// Random capability token embedded in the direct P2P frame URL.
+    pub token: String,
+    /// Optional expiration timestamp in Unix epoch milliseconds.
+    pub expires_at: Option<i64>,
+    /// True once stopped/revoked by either peer.
+    pub revoked: bool,
+}
+
+#[derive(Default)]
+struct CachedScreenFrame {
+    captured_at: Option<std::time::Instant>,
+    jpeg_bytes: Vec<u8>,
+}
+
+/// Thread-safe registry of live share & screen grants shared between [`ShareServer`] and callers.
 #[derive(Clone, Default)]
 pub struct ShareRegistry {
     grants: Arc<RwLock<HashMap<String, ShareGrant>>>,
+    screens: Arc<RwLock<HashMap<String, ScreenGrant>>>,
+    screen_cache: Arc<RwLock<CachedScreenFrame>>,
 }
 
 impl ShareRegistry {
@@ -80,8 +101,24 @@ impl ShareRegistry {
         }
     }
 
+    /// Registers a serverless direct P2P screen-sharing grant.
+    pub fn register_screen(&self, grant: ScreenGrant) {
+        self.screens.write().insert(grant.session_id.clone(), grant);
+    }
+
+    /// Immediately revokes a screen-sharing session (`410 Gone` on subsequent frame fetches).
+    pub fn revoke_screen(&self, session_id: &str) {
+        if let Some(grant) = self.screens.write().get_mut(session_id) {
+            grant.revoked = true;
+        }
+    }
+
     fn lookup(&self, share_id: &str) -> Option<ShareGrant> {
         self.grants.read().get(share_id).cloned()
+    }
+
+    fn lookup_screen(&self, session_id: &str) -> Option<ScreenGrant> {
+        self.screens.read().get(session_id).cloned()
     }
 }
 
@@ -186,6 +223,14 @@ pub fn build_share_url(
     }
 }
 
+/// Builds a direct P2P screen-sharing frame URL (zero intermediate server).
+#[must_use]
+pub fn build_screen_url(host: &str, port: u16, session_id: &str, token: &str) -> String {
+    let encoded_id = percent_encode_segment(session_id);
+    let encoded_tok = percent_encode_segment(token);
+    format!("http://{host}:{port}/screen/{encoded_id}/{encoded_tok}/frame.jpg")
+}
+
 struct ParsedRequest {
     method: String,
     path: String,
@@ -212,6 +257,18 @@ async fn handle_connection(stream: TcpStream, registry: ShareRegistry) -> std::i
         reader.get_mut().flush().await?;
     }
 
+    if let Some((session_id, token, action)) = parse_screen_route(&req.path) {
+        return handle_screen_request(
+            reader.get_mut(),
+            &req,
+            &registry,
+            &session_id,
+            &token,
+            &action,
+        )
+        .await;
+    }
+
     let Some((share_id, token, rel_segments)) = parse_share_route(&req.path) else {
         return write_simple_response(reader.get_mut(), 404, "Not Found", "Not Found").await;
     };
@@ -228,6 +285,140 @@ async fn handle_connection(stream: TcpStream, registry: ShareRegistry) -> std::i
     }
 
     dispatch_request(&mut reader, &req, &grant, &rel_segments).await
+}
+
+fn parse_screen_route(path: &str) -> Option<(String, String, String)> {
+    let stripped = path.strip_prefix("/screen/")?;
+    let mut parts = stripped.split('/').filter(|s| !s.is_empty());
+    let session_id = percent_decode(parts.next()?)?;
+    let token = percent_decode(parts.next()?)?;
+    let action = parts.next().unwrap_or("frame.jpg").to_string();
+    if session_id.is_empty() || token.is_empty() {
+        return None;
+    }
+    Some((session_id, token, action))
+}
+
+async fn handle_screen_request(
+    stream: &mut TcpStream,
+    req: &ParsedRequest,
+    registry: &ShareRegistry,
+    session_id: &str,
+    token: &str,
+    action: &str,
+) -> std::io::Result<()> {
+    let Some(grant) = registry.lookup_screen(session_id) else {
+        return write_simple_response(stream, 403, "Forbidden", "Forbidden").await;
+    };
+    if !ct_eq(grant.token.as_bytes(), token.as_bytes()) {
+        return write_simple_response(stream, 403, "Forbidden", "Forbidden").await;
+    }
+    if grant.revoked || is_expired(grant.expires_at) {
+        return write_simple_response(stream, 410, "Gone", "Screen session stopped").await;
+    }
+    if req.method != "GET" && req.method != "HEAD" {
+        return write_simple_response(stream, 405, "Method Not Allowed", "Method Not Allowed")
+            .await;
+    }
+    if action != "frame.jpg" {
+        return write_simple_response(stream, 404, "Not Found", "Not Found").await;
+    }
+
+    // Reuse freshly captured frame within 120ms to avoid redundant captures.
+    let cached = {
+        let guard = registry.screen_cache.read();
+        if guard
+            .captured_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(120))
+            && !guard.jpeg_bytes.is_empty()
+        {
+            Some(guard.jpeg_bytes.clone())
+        } else {
+            None
+        }
+    };
+
+    let bytes = if let Some(hit) = cached {
+        hit
+    } else {
+        let Ok(Ok(fresh)) = tokio::task::spawn_blocking(capture_screen_jpeg).await else {
+            return write_simple_response(
+                stream,
+                503,
+                "Service Unavailable",
+                "Screen capture unavailable on host",
+            )
+            .await;
+        };
+        {
+            let mut guard = registry.screen_cache.write();
+            guard.captured_at = Some(std::time::Instant::now());
+            guard.jpeg_bytes.clone_from(&fresh);
+        }
+        fresh
+    };
+
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: image/jpeg\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if req.method != "HEAD" {
+        stream.write_all(&bytes).await?;
+    }
+    stream.flush().await
+}
+
+fn capture_screen_jpeg() -> std::io::Result<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = std::env::temp_dir().join(format!("manis-screen-{}.jpg", uuid::Uuid::new_v4()));
+        let status = std::process::Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-t", "jpg", "-C"])
+            .arg(&tmp)
+            .status()?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::other("screencapture failed"));
+        }
+        let data = std::fs::read(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        data
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(output) = std::process::Command::new("grim")
+            .args(["-t", "jpeg", "-q", "68", "-"])
+            .output()
+            && output.status.success()
+            && !output.stdout.is_empty()
+        {
+            return Ok(output.stdout);
+        }
+        let tmp = std::env::temp_dir().join(format!("manis-screen-{}.jpg", uuid::Uuid::new_v4()));
+        let status = std::process::Command::new("scrot")
+            .args(["-z", "-q", "68"])
+            .arg(&tmp)
+            .status()?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::other("screen capture failed"));
+        }
+        let data = std::fs::read(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        data
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "screen capture not supported on this platform",
+        ))
+    }
 }
 
 async fn dispatch_request(
@@ -1396,5 +1587,60 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screen_endpoint_enforces_token_serves_cached_frame_and_revokes() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let registry = ShareRegistry::new();
+            registry.register_screen(ScreenGrant {
+                session_id: "scr-demo".into(),
+                token: "secret-tok-99".into(),
+                expires_at: None,
+                revoked: false,
+            });
+            // Seed a synthetic JPEG payload into the short frame cache so the test works headlessly.
+            {
+                let mut cache = registry.screen_cache.write();
+                cache.captured_at = Some(std::time::Instant::now());
+                cache.jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+            }
+
+            let mut server = ShareServer::start(0, registry.clone()).await.unwrap();
+            let port = server.port();
+
+            // Wrong token -> 403 Forbidden
+            let resp = raw_http(
+                port,
+                b"GET /screen/scr-demo/wrong-tok/frame.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await;
+            let (head, _) = split_http_response(&resp);
+            assert!(head.starts_with("HTTP/1.1 403 Forbidden"), "{head}");
+
+            // Valid token -> 200 OK + image/jpeg payload
+            let resp = raw_http(
+                port,
+                b"GET /screen/scr-demo/secret-tok-99/frame.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await;
+            let (head, body) = split_http_response(&resp);
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+            assert!(head.contains("Content-Type: image/jpeg"), "{head}");
+            assert_eq!(body, vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+
+            // Revoked -> 410 Gone immediately
+            registry.revoke_screen("scr-demo");
+            let resp = raw_http(
+                port,
+                b"GET /screen/scr-demo/secret-tok-99/frame.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await;
+            let (head, _) = split_http_response(&resp);
+            assert!(head.starts_with("HTTP/1.1 410 Gone"), "{head}");
+
+            server.stop();
+        });
     }
 }

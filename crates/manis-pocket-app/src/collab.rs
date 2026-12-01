@@ -66,43 +66,46 @@ impl KvmEdge {
 }
 
 /// Preferred screen-sharing / remote desktop client engine.
+///
+/// Defaults to [`ScreenShareEngine::NativeP2p`] — Manis Pocket's built-in
+/// serverless direct P2P screen viewer (zero intermediate rendezvous/relay server).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ScreenShareEngine {
     #[default]
-    Auto,
-    RustDesk,
-    Moonlight,
+    NativeP2p,
     Vnc,
+    Moonlight,
+    RustDesk,
 }
 
 impl ScreenShareEngine {
-    pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::RustDesk, Self::Moonlight, Self::Vnc];
+    pub(crate) const ALL: [Self; 4] = [Self::NativeP2p, Self::Vnc, Self::Moonlight, Self::RustDesk];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Auto => "auto",
-            Self::RustDesk => "rustdesk",
-            Self::Moonlight => "moonlight",
+            Self::NativeP2p => "native_p2p",
             Self::Vnc => "vnc",
+            Self::Moonlight => "moonlight",
+            Self::RustDesk => "rustdesk",
         }
     }
 
     pub(crate) fn parse(raw: &str) -> Self {
         match raw.trim() {
-            "rustdesk" => Self::RustDesk,
-            "moonlight" => Self::Moonlight,
             "vnc" => Self::Vnc,
-            _ => Self::Auto,
+            "moonlight" => Self::Moonlight,
+            "rustdesk" => Self::RustDesk,
+            _ => Self::NativeP2p,
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Auto => "自动",
-            Self::RustDesk => "RustDesk",
-            Self::Moonlight => "Moonlight",
+            Self::NativeP2p => "内置直连",
             Self::Vnc => "VNC",
+            Self::Moonlight => "Moonlight",
+            Self::RustDesk => "RustDesk(直连)",
         }
     }
 }
@@ -133,19 +136,13 @@ impl CollabCapabilities {
         }
     }
 
-    /// Resolves [`ScreenShareEngine::Auto`] to the best installed engine on this host.
-    pub(crate) fn resolve_engine(&self, preferred: ScreenShareEngine) -> ScreenShareEngine {
-        match preferred {
-            ScreenShareEngine::Auto => {
-                if self.rustdesk_bin.is_some() {
-                    ScreenShareEngine::RustDesk
-                } else if self.moonlight_bin.is_some() {
-                    ScreenShareEngine::Moonlight
-                } else {
-                    ScreenShareEngine::Vnc
-                }
-            }
-            explicit => explicit,
+    /// Returns whether `engine` is usable on this host.
+    pub(crate) fn is_available(&self, engine: ScreenShareEngine) -> bool {
+        match engine {
+            ScreenShareEngine::NativeP2p => true,
+            ScreenShareEngine::Vnc => self.vnc_supported,
+            ScreenShareEngine::Moonlight => self.moonlight_bin.is_some(),
+            ScreenShareEngine::RustDesk => self.rustdesk_bin.is_some(),
         }
     }
 }
@@ -332,11 +329,15 @@ pub(crate) fn launch_screen_share(
     if clean_host.is_empty() {
         return Err("尚未获取到该设备的局域网 IP，请先确保设备在线".to_string());
     }
-    let engine = caps.resolve_engine(preferred);
-    match engine {
+    match preferred {
+        ScreenShareEngine::NativeP2p => {
+            Err("内置直连引擎由 P2P 屏幕窗口直接处理（无需外部客户端或中转服务器）".to_string())
+        }
         ScreenShareEngine::RustDesk => {
             let Some(bin) = caps.rustdesk_bin.as_ref() else {
-                return Err("未安装 RustDesk，请先安装或切换为 Moonlight / VNC".to_string());
+                return Err(
+                    "未安装 RustDesk，请使用「内置直连」或切换为 VNC / Moonlight".to_string(),
+                );
             };
             Command::new(bin)
                 .arg("--connect")
@@ -345,12 +346,12 @@ pub(crate) fn launch_screen_share(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|e| format!("拉起 RustDesk 失败：{e}"))?;
-            Ok(format!("已通过 RustDesk 连接 {clean_host}"))
+                .map_err(|e| format!("拉起 RustDesk 直连失败：{e}"))?;
+            Ok(format!("已通过 RustDesk 直连 IP {clean_host}"))
         }
         ScreenShareEngine::Moonlight => {
             let Some(bin) = caps.moonlight_bin.as_ref() else {
-                return Err("未安装 Moonlight，请先安装或切换为 RustDesk / VNC".to_string());
+                return Err("未安装 Moonlight，请使用「内置直连」或切换为 VNC".to_string());
             };
             #[cfg(target_os = "macos")]
             {
@@ -375,7 +376,7 @@ pub(crate) fn launch_screen_share(
             }
             Ok(format!("已拉起 Moonlight（目标 {clean_host}）"))
         }
-        ScreenShareEngine::Vnc | ScreenShareEngine::Auto => {
+        ScreenShareEngine::Vnc => {
             let vnc_url = format!("vnc://{clean_host}");
             #[cfg(target_os = "macos")]
             {
@@ -543,46 +544,34 @@ mod tests {
     }
 
     #[test]
-    fn auto_screen_engine_prefers_rustdesk_then_moonlight_then_vnc() {
-        let with_rustdesk = CollabCapabilities {
-            lan_mouse_bin: None,
-            rustdesk_bin: Some(PathBuf::from(
-                "/Applications/RustDesk.app/Contents/MacOS/RustDesk",
-            )),
-            moonlight_bin: Some(PathBuf::from(
-                "/Applications/Moonlight.app/Contents/MacOS/Moonlight",
-            )),
-            vnc_supported: true,
-        };
+    fn screen_engine_defaults_to_serverless_native_p2p() {
+        assert_eq!(ScreenShareEngine::default(), ScreenShareEngine::NativeP2p);
         assert_eq!(
-            with_rustdesk.resolve_engine(ScreenShareEngine::Auto),
-            ScreenShareEngine::RustDesk
+            ScreenShareEngine::parse("auto"),
+            ScreenShareEngine::NativeP2p
         );
         assert_eq!(
-            with_rustdesk.resolve_engine(ScreenShareEngine::Vnc),
-            ScreenShareEngine::Vnc
+            ScreenShareEngine::parse("native_p2p"),
+            ScreenShareEngine::NativeP2p
         );
-
-        let only_moonlight = CollabCapabilities {
-            lan_mouse_bin: None,
-            rustdesk_bin: None,
-            moonlight_bin: Some(PathBuf::from("/usr/bin/moonlight")),
-            vnc_supported: true,
-        };
+        assert_eq!(ScreenShareEngine::parse("vnc"), ScreenShareEngine::Vnc);
         assert_eq!(
-            only_moonlight.resolve_engine(ScreenShareEngine::Auto),
+            ScreenShareEngine::parse("moonlight"),
             ScreenShareEngine::Moonlight
         );
+        assert_eq!(
+            ScreenShareEngine::parse("rustdesk"),
+            ScreenShareEngine::RustDesk
+        );
 
-        let fallback_vnc = CollabCapabilities {
+        let minimal_caps = CollabCapabilities {
             lan_mouse_bin: None,
             rustdesk_bin: None,
             moonlight_bin: None,
             vnc_supported: true,
         };
-        assert_eq!(
-            fallback_vnc.resolve_engine(ScreenShareEngine::Auto),
-            ScreenShareEngine::Vnc
-        );
+        assert!(minimal_caps.is_available(ScreenShareEngine::NativeP2p));
+        assert!(minimal_caps.is_available(ScreenShareEngine::Vnc));
+        assert!(!minimal_caps.is_available(ScreenShareEngine::RustDesk));
     }
 }

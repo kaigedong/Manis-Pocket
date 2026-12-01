@@ -13,9 +13,11 @@ use futures::StreamExt;
 use libp2p::gossipsub::{self, IdentTopic, MessageAuthenticity, MessageId};
 use libp2p::identity::Keypair;
 use libp2p::mdns;
+use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport};
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{PeerId, SwarmBuilder};
+use libp2p::{Multiaddr, PeerId, SwarmBuilder};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
@@ -109,6 +111,16 @@ pub struct NetworkManager {
     /// IP:port strings of our own listen addresses (collected from `NewListenAddr`).
     /// Used to avoid dialing ourselves when mDNS returns self-reflected addresses.
     local_addrs: HashSet<String>,
+    /// Multi-NIC route book per peer: ordered by priority (last good NIC -> LAN -> `ZeroTier`).
+    peer_addresses: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Sequential interface probe cursor per peer during failover dialing.
+    peer_dial_cursor: HashMap<PeerId, usize>,
+    /// The transport address currently active for a connected peer.
+    active_peer_addrs: HashMap<PeerId, Multiaddr>,
+    /// Paired peers whose `auto_connect` toggle is explicitly turned off.
+    auto_connect_disabled: HashSet<PeerId>,
+    /// Peers manually disconnected by the user (Bluetooth-style pause until manual connect).
+    manually_disconnected: HashSet<PeerId>,
 }
 
 impl NetworkManager {
@@ -311,12 +323,24 @@ impl NetworkManager {
             listen_port,
             local_peer_id,
             local_addrs: HashSet::new(),
+            peer_addresses: HashMap::new(),
+            peer_dial_cursor: HashMap::new(),
+            active_peer_addrs: HashMap::new(),
+            auto_connect_disabled: HashSet::new(),
+            manually_disconnected: HashSet::new(),
         })
     }
 
     /// Finds a known peer whose advertised address matches `addr`.
-    fn peer_id_for_addr(&self, addr: &libp2p::Multiaddr) -> Option<PeerId> {
-        let text = addr.to_string();
+    fn peer_id_for_addr(&self, addr: &Multiaddr) -> Option<PeerId> {
+        let text = strip_p2p_protocol(addr).to_string();
+        if let Some((peer, _)) = self
+            .peer_addresses
+            .iter()
+            .find(|(_, addrs)| addrs.iter().any(|known| known.to_string() == text))
+        {
+            return Some(*peer);
+        }
         self.discovered_peers
             .iter()
             .find(|(_, info)| info.addresses.iter().any(|known| known == &text))
@@ -356,6 +380,32 @@ impl NetworkManager {
             self.clipboard_peers.len(),
             self.paired_peers.len()
         );
+    }
+
+    /// Seeds the multi-NIC route book and `auto_connect` flags from SQLite on startup.
+    ///
+    /// Each entry is `(peer_id, last_good_addr, addresses, auto_connect)`.
+    pub fn set_initial_peer_routes(
+        &mut self,
+        routes: Vec<(String, Option<String>, Vec<String>, bool)>,
+    ) {
+        for (peer_id, last_good, addrs, auto_connect) in routes {
+            let Ok(peer) = peer_id.parse::<PeerId>() else {
+                continue;
+            };
+            if !auto_connect {
+                self.auto_connect_disabled.insert(peer);
+            }
+            let active = last_good.as_deref().and_then(parse_transport_addr);
+            let parsed: Vec<Multiaddr> = addrs
+                .iter()
+                .filter_map(|raw| parse_transport_addr(raw))
+                .collect();
+            let merged = merge_peer_multiaddrs(active.as_ref(), &[], &parsed, false);
+            if !merged.is_empty() {
+                self.peer_addresses.insert(peer, merged);
+            }
+        }
     }
 
     /// Drives the swarm: it subscribes to the pairing topic, listens on the
@@ -436,11 +486,30 @@ impl NetworkManager {
                         log::debug!("Skipping self-dial for new peer {peer_id}: {addr}");
                         continue;
                     }
+                    let clean_addr = strip_p2p_protocol(&addr);
+                    let existing = self
+                        .peer_addresses
+                        .get(&peer_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let active = self.active_peer_addrs.get(&peer_id).cloned();
+                    let merged = merge_peer_multiaddrs(
+                        active.as_ref(),
+                        &existing,
+                        std::slice::from_ref(&clean_addr),
+                        false,
+                    );
+                    self.peer_addresses.insert(peer_id, merged.clone());
+
                     let connected = self.swarm.is_connected(&peer_id);
+                    let display_name = self
+                        .discovered_peers
+                        .get(&peer_id)
+                        .map_or_default(|p| p.display_name.clone());
                     let info = PeerInfo {
                         peer_id: peer_id.to_string(),
-                        display_name: String::new(),
-                        addresses: vec![addr.to_string()],
+                        display_name,
+                        addresses: merged.iter().map(ToString::to_string).collect(),
                         is_connected: connected,
                     };
                     self.discovered_peers.insert(peer_id, info);
@@ -451,9 +520,17 @@ impl NetworkManager {
                         log::debug!("Already connected to {peer_id}, not dialing again");
                         continue;
                     }
-                    if let Err(e) = self.swarm.dial(peer_id) {
-                        log::debug!("Dial failed for {peer_id}: {e:?}");
+                    if self.manually_disconnected.contains(&peer_id)
+                        || (self.paired_peers.contains(&peer_id)
+                            && self.auto_connect_disabled.contains(&peer_id))
+                    {
+                        log::debug!(
+                            "Skipping mDNS auto-dial for {peer_id} (manual disconnect or auto-connect off)"
+                        );
+                        continue;
                     }
+                    self.peer_dial_cursor.insert(peer_id, 0);
+                    self.dial_next_interface(peer_id);
                 }
             }
             SwarmEvent::Behaviour(ManisPocketBehaviourEvent::Mdns(mdns::Event::Expired(peers))) => {
@@ -466,7 +543,7 @@ impl NetworkManager {
                 }
             }
 
-            // Identify: now we know the device name — emit to UI
+            // Identify: now we know the device name & fresh multi-NIC listen addresses!
             SwarmEvent::Behaviour(ManisPocketBehaviourEvent::Identify(
                 libp2p::identify::Event::Received { peer_id, info, .. },
             )) => {
@@ -480,55 +557,88 @@ impl NetworkManager {
                     .unwrap_or("Unknown")
                     .to_string();
                 log::info!("Identified {peer_id} as {device_name}");
-                let observed_addr = info.observed_addr.to_string();
-                let listen_addrs: Vec<String> = info
-                    .listen_addrs
-                    .iter()
-                    .map(std::string::ToString::to_string)
-                    .collect();
-
-                if let Some(peer_info) = self.discovered_peers.get_mut(&peer_id) {
-                    peer_info.display_name = device_name;
-                    if !listen_addrs.is_empty() {
-                        peer_info.addresses = listen_addrs;
-                    } else if !observed_addr.is_empty() {
-                        peer_info.addresses = vec![observed_addr];
+                let fresh_addrs: Vec<Multiaddr> =
+                    info.listen_addrs.iter().map(strip_p2p_protocol).collect();
+                let active = self.active_peer_addrs.get(&peer_id).cloned();
+                // Replace stale NICs with the live listen addresses reported over this active link.
+                let refreshed = merge_peer_multiaddrs(active.as_ref(), &[], &fresh_addrs, true);
+                let addr_strings: Vec<String> = if refreshed.is_empty() {
+                    let obs = strip_p2p_protocol(&info.observed_addr).to_string();
+                    if obs.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![obs]
                     }
-                    let updated = peer_info.clone();
-                    self.state_emit(&SyncEvent::PeerDiscovered { peer: updated });
                 } else {
-                    let peer_info = PeerInfo {
-                        peer_id: peer_id.to_string(),
-                        display_name: device_name,
-                        addresses: if listen_addrs.is_empty() {
-                            vec![observed_addr]
-                        } else {
-                            listen_addrs
-                        },
-                        is_connected: true,
-                    };
-                    self.discovered_peers.insert(peer_id, peer_info.clone());
-                    self.state_emit(&SyncEvent::PeerDiscovered { peer: peer_info });
-                }
+                    self.peer_addresses.insert(peer_id, refreshed.clone());
+                    refreshed.iter().map(ToString::to_string).collect()
+                };
+
+                let connected = self.swarm.is_connected(&peer_id);
+                let peer_info = PeerInfo {
+                    peer_id: peer_id.to_string(),
+                    display_name: device_name.clone(),
+                    addresses: addr_strings.clone(),
+                    is_connected: connected,
+                };
+                self.discovered_peers.insert(peer_id, peer_info.clone());
+                self.state_emit(&SyncEvent::PeerDiscovered { peer: peer_info });
+                self.state_emit(&SyncEvent::PeerRouteUpdated {
+                    peer_id: peer_id.to_string(),
+                    display_name: device_name,
+                    active_addr: active.as_ref().map(ToString::to_string),
+                    addresses: addr_strings,
+                });
             }
 
-            SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                log::info!("Connection established with {peer_id}");
+            SwarmEvent::ConnectionEstablished {
+                peer_id, endpoint, ..
+            } => {
+                let remote_addr = strip_p2p_protocol(endpoint.get_remote_address());
+                log::info!("Connection established with {peer_id} via {remote_addr}");
+                self.peer_dial_cursor.remove(&peer_id);
+                self.manually_disconnected.remove(&peer_id);
+                self.active_peer_addrs.insert(peer_id, remote_addr.clone());
+
+                let existing = self
+                    .peer_addresses
+                    .get(&peer_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let merged = merge_peer_multiaddrs(Some(&remote_addr), &existing, &[], false);
+                let addr_strings: Vec<String> = merged.iter().map(ToString::to_string).collect();
+                self.peer_addresses.insert(peer_id, merged);
+
                 if self.clipboard_peers.contains(&peer_id) {
                     self.request_head(peer_id);
                 }
+                let mut known_name = String::new();
                 if let Some(peer_info) = self.discovered_peers.get_mut(&peer_id) {
                     peer_info.is_connected = true;
-                    // Only emit if we already have a display_name from Identify
+                    peer_info.addresses.clone_from(&addr_strings);
+                    known_name.clone_from(&peer_info.display_name);
                     if !peer_info.display_name.is_empty() {
                         let info = peer_info.clone();
                         self.state_emit(&SyncEvent::PeerDiscovered { peer: info });
                     }
                 }
-                // If not in discovered_peers yet, Identify will handle it
+                self.state_emit(&SyncEvent::PeerRouteUpdated {
+                    peer_id: peer_id.to_string(),
+                    display_name: known_name,
+                    active_addr: Some(remote_addr.to_string()),
+                    addresses: addr_strings,
+                });
             }
-            SwarmEvent::ConnectionClosed { peer_id, .. } => {
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                num_established,
+                ..
+            } => {
+                if num_established > 0 {
+                    return;
+                }
                 log::warn!("Connection closed with {peer_id}");
+                self.active_peer_addrs.remove(&peer_id);
                 if let Some(peer_info) = self.discovered_peers.get_mut(&peer_id) {
                     peer_info.is_connected = false;
                     if !peer_info.display_name.is_empty() {
@@ -580,6 +690,16 @@ impl NetworkManager {
                 });
             }
             SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                if let Some(peer) = peer_id
+                    && !self.swarm.is_connected(&peer)
+                    && !self.manually_disconnected.contains(&peer)
+                    && self.dial_next_interface(peer)
+                {
+                    log::debug!(
+                        "Interface probe failed for {peer} ({error:?}); rolling over to next NIC"
+                    );
+                    return;
+                }
                 log::error!("Outgoing connection error: {peer_id:?} ({error:?})");
                 self.emit_error(ErrorCode::Network, format!("Connection failed: {error:?}"));
             }
@@ -1060,6 +1180,12 @@ impl NetworkManager {
                 if let Ok(peer) = peer_id.parse::<PeerId>() {
                     self.paired_peers.remove(&peer);
                     self.clipboard_peers.remove(&peer);
+                    self.peer_addresses.remove(&peer);
+                    self.peer_dial_cursor.remove(&peer);
+                    self.active_peer_addrs.remove(&peer);
+                    self.auto_connect_disabled.remove(&peer);
+                    self.manually_disconnected.remove(&peer);
+                    let _ = self.swarm.disconnect_peer_id(peer);
                 }
             }
             SyncCommand::SetClipboardSyncAllowed { peer_id, allowed } => {
@@ -1124,6 +1250,99 @@ impl NetworkManager {
                     &conversation_id,
                     &access_mode,
                 );
+            }
+            SyncCommand::ConnectPeer { peer_id, addresses } => {
+                if let Ok(peer) = peer_id.parse::<PeerId>() {
+                    self.manually_disconnected.remove(&peer);
+                    let parsed: Vec<Multiaddr> = addresses
+                        .iter()
+                        .filter_map(|raw| parse_transport_addr(raw))
+                        .collect();
+                    if !parsed.is_empty() {
+                        let existing = self.peer_addresses.get(&peer).cloned().unwrap_or_default();
+                        let active = self.active_peer_addrs.get(&peer).cloned();
+                        let merged =
+                            merge_peer_multiaddrs(active.as_ref(), &existing, &parsed, false);
+                        self.peer_addresses.insert(peer, merged);
+                    }
+                    if !self.swarm.is_connected(&peer) {
+                        self.peer_dial_cursor.insert(peer, 0);
+                        self.last_dial.insert(peer, Instant::now());
+                        if !self.dial_next_interface(peer) {
+                            let _ = self.swarm.dial(peer);
+                        }
+                    }
+                }
+            }
+            SyncCommand::DisconnectPeer { peer_id } => {
+                if let Ok(peer) = peer_id.parse::<PeerId>() {
+                    self.manually_disconnected.insert(peer);
+                    self.peer_dial_cursor.remove(&peer);
+                    self.active_peer_addrs.remove(&peer);
+                    let _ = self.swarm.disconnect_peer_id(peer);
+                    if let Some(peer_info) = self.discovered_peers.get_mut(&peer) {
+                        peer_info.is_connected = false;
+                        if !peer_info.display_name.is_empty() {
+                            let info = peer_info.clone();
+                            self.state_emit(&SyncEvent::PeerDiscovered { peer: info });
+                        }
+                    }
+                }
+            }
+            SyncCommand::SetPeerAutoConnect { peer_id, enabled } => {
+                if let Ok(peer) = peer_id.parse::<PeerId>() {
+                    if enabled {
+                        self.auto_connect_disabled.remove(&peer);
+                    } else {
+                        self.auto_connect_disabled.insert(peer);
+                    }
+                }
+            }
+            SyncCommand::UpdatePeerAddresses { peer_id, addresses } => {
+                if let Ok(peer) = peer_id.parse::<PeerId>() {
+                    let parsed: Vec<Multiaddr> = addresses
+                        .iter()
+                        .filter_map(|raw| parse_transport_addr(raw))
+                        .collect();
+                    let existing = self.peer_addresses.get(&peer).cloned().unwrap_or_default();
+                    let active = self.active_peer_addrs.get(&peer).cloned();
+                    let merged = merge_peer_multiaddrs(active.as_ref(), &existing, &parsed, false);
+                    if !merged.is_empty() {
+                        self.peer_addresses.insert(peer, merged);
+                    }
+                }
+            }
+            SyncCommand::RequestScreenShare {
+                peer_id,
+                session_id,
+                requester_name,
+            } => {
+                self.send_screen_share_request(&peer_id, &session_id, &requester_name);
+            }
+            SyncCommand::SendScreenShareOffer {
+                peer_id,
+                session_id,
+                host_name,
+                urls,
+                width,
+                height,
+                fps,
+            } => {
+                self.send_screen_share_offer(
+                    &peer_id,
+                    &session_id,
+                    &host_name,
+                    urls,
+                    width,
+                    height,
+                    fps,
+                );
+            }
+            SyncCommand::StopScreenShare {
+                peer_id,
+                session_id,
+            } => {
+                self.send_screen_share_stop(&peer_id, &session_id);
             }
             SyncCommand::SendFileChunk {
                 peer_id,
@@ -1240,13 +1459,17 @@ impl NetworkManager {
         }
 
         // A dropped connection used to mean "silently offline until mDNS happens
-        // to announce the peer again". Redial paired peers on a slow cadence so a
-        // transient network blip heals on its own.
+        // to announce the peer again". Redial paired peers whose auto_connect is on
+        // and that have not been manually disconnected, probing each saved NIC in turn.
         let offline: Vec<_> = self
             .paired_peers
             .iter()
             .copied()
             .filter(|peer| !self.swarm.is_connected(peer))
+            .filter(|peer| {
+                !self.manually_disconnected.contains(peer)
+                    && !self.auto_connect_disabled.contains(peer)
+            })
             .filter(|peer| {
                 self.last_dial
                     .get(peer)
@@ -1254,10 +1477,46 @@ impl NetworkManager {
             })
             .collect();
         for peer in offline {
-            log::debug!("redialing paired peer {peer}");
+            log::debug!("redialing paired peer {peer} via multi-NIC route book");
             self.last_dial.insert(peer, Instant::now());
-            let _ = self.swarm.dial(peer);
+            self.peer_dial_cursor.insert(peer, 0);
+            if !self.dial_next_interface(peer) {
+                let _ = self.swarm.dial(peer);
+            }
         }
+    }
+
+    /// Attempts to dial the next candidate network interface for `peer`.
+    /// Returns `true` if a dial attempt was initiated, or `false` when all interfaces were tried.
+    fn dial_next_interface(&mut self, peer: PeerId) -> bool {
+        if self.swarm.is_connected(&peer) {
+            self.peer_dial_cursor.remove(&peer);
+            return false;
+        }
+        let Some(addrs) = self.peer_addresses.get(&peer) else {
+            return false;
+        };
+        let cursor = self.peer_dial_cursor.get(&peer).copied().unwrap_or(0);
+        if cursor >= addrs.len() {
+            self.peer_dial_cursor.remove(&peer);
+            return false;
+        }
+        let target = addrs[cursor].clone();
+        self.peer_dial_cursor.insert(peer, cursor + 1);
+        log::info!(
+            "Probing interface {}/{} for {peer}: {target}",
+            cursor + 1,
+            addrs.len()
+        );
+        let opts = DialOpts::peer_id(peer)
+            .addresses(vec![target])
+            .condition(PeerCondition::Disconnected)
+            .build();
+        if let Err(err) = self.swarm.dial(opts) {
+            log::debug!("DialOpts failed for {peer}: {err:?}");
+            return self.dial_next_interface(peer);
+        }
+        true
     }
 
     fn persist_clipboard(&self, register: &ClipboardRegister) -> bool {
@@ -1327,6 +1586,7 @@ impl NetworkManager {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_chat_request(
         &mut self,
         peer: PeerId,
@@ -1405,6 +1665,43 @@ impl NetworkManager {
                     share_id,
                     conversation_id,
                     access_mode,
+                });
+                self.respond_chat(channel, true, None);
+            }
+            ChatWireRequest::ScreenShareRequest {
+                session_id,
+                requester_name,
+            } => {
+                self.state_emit(&SyncEvent::ScreenShareRequested {
+                    peer_id: peer.to_string(),
+                    session_id,
+                    requester_name,
+                });
+                self.respond_chat(channel, true, None);
+            }
+            ChatWireRequest::ScreenShareOffer {
+                session_id,
+                host_name,
+                urls,
+                width,
+                height,
+                fps,
+            } => {
+                self.state_emit(&SyncEvent::ScreenShareOffered {
+                    peer_id: peer.to_string(),
+                    session_id,
+                    host_name,
+                    urls,
+                    width,
+                    height,
+                    fps,
+                });
+                self.respond_chat(channel, true, None);
+            }
+            ChatWireRequest::ScreenShareStop { session_id } => {
+                self.state_emit(&SyncEvent::ScreenShareStopped {
+                    peer_id: peer.to_string(),
+                    session_id,
                 });
                 self.respond_chat(channel, true, None);
             }
@@ -1665,6 +1962,76 @@ impl NetworkManager {
         }
     }
 
+    fn send_screen_share_request(&mut self, peer_id: &str, session_id: &str, requester_name: &str) {
+        let Ok(peer) = peer_id.parse::<PeerId>() else {
+            return;
+        };
+        if peer == self.local_peer_id
+            || !self.paired_peers.contains(&peer)
+            || !self.swarm.is_connected(&peer)
+        {
+            return;
+        }
+        self.swarm.behaviour_mut().chat.send_request(
+            &peer,
+            ChatWireRequest::ScreenShareRequest {
+                session_id: session_id.to_string(),
+                requester_name: requester_name.to_string(),
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_screen_share_offer(
+        &mut self,
+        peer_id: &str,
+        session_id: &str,
+        host_name: &str,
+        urls: Vec<String>,
+        width: u32,
+        height: u32,
+        fps: u8,
+    ) {
+        let Ok(peer) = peer_id.parse::<PeerId>() else {
+            return;
+        };
+        if peer == self.local_peer_id
+            || !self.paired_peers.contains(&peer)
+            || !self.swarm.is_connected(&peer)
+        {
+            return;
+        }
+        self.swarm.behaviour_mut().chat.send_request(
+            &peer,
+            ChatWireRequest::ScreenShareOffer {
+                session_id: session_id.to_string(),
+                host_name: host_name.to_string(),
+                urls,
+                width,
+                height,
+                fps,
+            },
+        );
+    }
+
+    fn send_screen_share_stop(&mut self, peer_id: &str, session_id: &str) {
+        let Ok(peer) = peer_id.parse::<PeerId>() else {
+            return;
+        };
+        if peer == self.local_peer_id
+            || !self.paired_peers.contains(&peer)
+            || !self.swarm.is_connected(&peer)
+        {
+            return;
+        }
+        self.swarm.behaviour_mut().chat.send_request(
+            &peer,
+            ChatWireRequest::ScreenShareStop {
+                session_id: session_id.to_string(),
+            },
+        );
+    }
+
     fn send_chat_file(
         &mut self,
         target_peers: Vec<String>,
@@ -1902,9 +2269,138 @@ fn parse_host_port_to_multiaddr(input: &str) -> String {
     if let Some(colon) = input.rfind(':') {
         let host = &input[..colon];
         let port = &input[colon + 1..];
-        return format!("/ip4/{host}/tcp/{port}");
+        if host.parse::<std::net::Ipv4Addr>().is_ok() {
+            return format!("/ip4/{host}/tcp/{port}");
+        }
+        return format!("/dns4/{host}/tcp/{port}");
+    }
+    if input.parse::<std::net::Ipv4Addr>().is_ok() {
+        return format!("/ip4/{input}/tcp/{LISTEN_PORT}");
+    }
+    if input.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("/ip6/{input}/tcp/{LISTEN_PORT}");
     }
     input.to_string()
+}
+
+fn strip_p2p_protocol(addr: &Multiaddr) -> Multiaddr {
+    let mut out = Multiaddr::empty();
+    for proto in addr {
+        if matches!(proto, Protocol::P2p(_)) {
+            break;
+        }
+        out.push(proto);
+    }
+    out
+}
+
+fn parse_transport_addr(raw: &str) -> Option<Multiaddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        parse_host_port_to_multiaddr(trimmed)
+    };
+    let parsed = normalized.parse::<Multiaddr>().ok()?;
+    let stripped = strip_p2p_protocol(&parsed);
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
+fn multiaddr_route_rank(addr: &Multiaddr) -> (u8, String) {
+    let mut rank = 5u8;
+    for proto in addr {
+        match proto {
+            Protocol::Ip4(ip) => {
+                if ip.is_unspecified() || ip.is_link_local() {
+                    rank = 9;
+                } else if ip.is_loopback() {
+                    rank = 8;
+                } else {
+                    rank = match ip.octets() {
+                        [192, 168, ..] => 1,
+                        [172, b, ..] if (16..=31).contains(&b) => 2,
+                        [10, ..] => 3,
+                        _ => 4,
+                    };
+                }
+                break;
+            }
+            Protocol::Ip6(ip) => {
+                rank = if ip.is_loopback() || ip.is_unspecified() {
+                    8
+                } else {
+                    6
+                };
+                break;
+            }
+            _ => {}
+        }
+    }
+    (rank, addr.to_string())
+}
+
+/// Merges and prioritizes a peer's multi-NIC transport addresses.
+///
+/// When `replace_stale` is true (e.g. fresh `Identify` list after connecting),
+/// old unreachable addresses are pruned and replaced by `[active, ...fresh]`.
+fn merge_peer_multiaddrs(
+    active: Option<&Multiaddr>,
+    existing: &[Multiaddr],
+    fresh: &[Multiaddr],
+    replace_stale: bool,
+) -> Vec<Multiaddr> {
+    let mut raw: Vec<Multiaddr> = Vec::new();
+    let mut push_unique = |addr: &Multiaddr| {
+        let clean = strip_p2p_protocol(addr);
+        if clean.is_empty() {
+            return;
+        }
+        // Drop unspecified (0.0.0.0) and link-local (169.254.x.x).
+        for proto in &clean {
+            if let Protocol::Ip4(ip) = proto
+                && (ip.is_unspecified() || ip.is_link_local())
+            {
+                return;
+            }
+        }
+        if !raw.iter().any(|item| item == &clean) {
+            raw.push(clean);
+        }
+    };
+
+    if let Some(a) = active {
+        push_unique(a);
+    }
+    if !replace_stale {
+        for addr in existing {
+            push_unique(addr);
+        }
+    }
+    for addr in fresh {
+        push_unique(addr);
+    }
+
+    // If any non-loopback address exists, drop loopback addresses so remote peers
+    // never waste time probing 127.0.0.1. Keep loopback if it is the ONLY route (unit tests).
+    let has_non_loopback = raw.iter().any(|addr| multiaddr_route_rank(addr).0 < 8);
+    if has_non_loopback {
+        raw.retain(|addr| multiaddr_route_rank(addr).0 < 8);
+    }
+
+    let active_clean = active.map(strip_p2p_protocol);
+    raw.sort_by_key(|addr| {
+        let is_active = active_clean.as_ref().is_some_and(|a| a == addr);
+        let (rank, text) = multiaddr_route_rank(addr);
+        (u8::from(!is_active), rank, text)
+    });
+    raw
 }
 
 #[cfg(test)]
@@ -2260,5 +2756,183 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_nic_route_book_prioritizes_active_lan_zerotier_and_prunes_stale() {
+        assert_eq!(
+            parse_host_port_to_multiaddr("10.147.20.140"),
+            format!("/ip4/10.147.20.140/tcp/{LISTEN_PORT}")
+        );
+        let zt: Multiaddr = "/ip4/10.147.20.140/tcp/31774".parse().unwrap();
+        let lan: Multiaddr = "/ip4/192.168.3.12/tcp/31774".parse().unwrap();
+        let dead_old: Multiaddr = "/ip4/192.168.99.99/tcp/31774".parse().unwrap();
+        let lo: Multiaddr = "/ip4/127.0.0.1/tcp/31774".parse().unwrap();
+
+        // Without active route: LAN (192.168.*) comes ahead of ZeroTier (10.*), loopback dropped.
+        let ordered = merge_peer_multiaddrs(
+            None,
+            std::slice::from_ref(&dead_old),
+            &[lo, zt.clone(), lan.clone()],
+            false,
+        );
+        assert_eq!(ordered[0], lan);
+        assert!(ordered.contains(&zt));
+        assert!(!ordered.iter().any(|a| a.to_string().contains("127.0.0.1")));
+
+        // Once ZeroTier connects and Identify refreshes listen_addrs, ZeroTier is promoted first
+        // and the dead stale 192.168.99.99 NIC is pruned!
+        let refreshed = merge_peer_multiaddrs(
+            Some(&zt),
+            std::slice::from_ref(&dead_old),
+            &[lan.clone(), zt.clone()],
+            true,
+        );
+        assert_eq!(refreshed[0], zt);
+        assert_eq!(refreshed[1], lan);
+        assert!(!refreshed.contains(&dead_old));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multi_nic_failover_connects_and_honors_manual_disconnect() {
+        let state_a: SharedState = Arc::new(std::sync::Mutex::new(
+            crate::state::SyncState::new("MacBook", "mac-fn").unwrap(),
+        ));
+        let state_b: SharedState = Arc::new(std::sync::Mutex::new(
+            crate::state::SyncState::new("Omarchy2", "oma-fn").unwrap(),
+        ));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let key_a = Keypair::generate_ed25519();
+            let key_b = Keypair::generate_ed25519();
+            let peer_a = PeerId::from(key_a.public());
+            let peer_b = PeerId::from(key_b.public());
+
+            let events_a = Arc::new(std::sync::Mutex::new(Vec::<SyncEvent>::new()));
+            let events_a_cb = events_a.clone();
+            state_a
+                .lock()
+                .unwrap()
+                .on_event
+                .lock()
+                .replace(Box::new(move |json| {
+                    if let Ok(ev) = serde_json::from_str::<SyncEvent>(json) {
+                        events_a_cb.lock().unwrap().push(ev);
+                    }
+                }));
+            let b_addr = Arc::new(std::sync::Mutex::new(None::<String>));
+            let b_addr_cb = b_addr.clone();
+            state_b
+                .lock()
+                .unwrap()
+                .on_event
+                .lock()
+                .replace(Box::new(move |json| {
+                    if let Ok(SyncEvent::Listening { address }) = serde_json::from_str(json)
+                        && address.starts_with("/ip4/")
+                    {
+                        let mut slot = b_addr_cb.lock().unwrap();
+                        if !address.contains("/127.0.0.1/") || slot.is_none() {
+                            *slot = Some(address);
+                        }
+                    }
+                }));
+
+            let (tx_a, rx_a) = mpsc::unbounded_channel();
+            let (tx_b, rx_b) = mpsc::unbounded_channel();
+            let mut net_a = NetworkManager::new_with_port(rx_a, state_a.clone(), key_a, 0).unwrap();
+            let mut net_b = NetworkManager::new_with_port(rx_b, state_b.clone(), key_b, 0).unwrap();
+            net_a.set_initial_paired_peers(vec![peer_b.to_string()]);
+            net_b.set_initial_paired_peers(vec![peer_a.to_string()]);
+            // Disable auto-connect on both so mDNS cannot beat our explicit multi-NIC ConnectPeer probe.
+            net_a.set_initial_peer_routes(vec![(peer_b.to_string(), None, Vec::new(), false)]);
+            net_b.set_initial_peer_routes(vec![(peer_a.to_string(), None, Vec::new(), false)]);
+
+            let task_a = tokio::spawn(async move {
+                net_a.run().await;
+            });
+            let task_b = tokio::spawn(async move {
+                net_b.run().await;
+            });
+
+            // Wait briefly so non-loopback Listening addresses arrive if present.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let listen_b = loop {
+                if let Some(a) = b_addr.lock().unwrap().clone() {
+                    break a;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+
+            // Give Peer A a dead first NIC (port 1 on the same IP -> instant ECONNREFUSED)
+            // plus the real listening address of Peer B. Port "1" sorts before any ephemeral port,
+            // so NIC #1 is probed first and MUST fail over automatically to NIC #2.
+            let ip_part = listen_b.split('/').nth(2).unwrap_or("127.0.0.1");
+            let dead_nic = format!("/ip4/{ip_part}/tcp/1");
+            tx_a.send(SyncCommand::ConnectPeer {
+                peer_id: peer_b.to_string(),
+                addresses: vec![dead_nic.clone(), listen_b.clone()],
+            })
+            .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut connected_and_pruned = false;
+            while Instant::now() < deadline {
+                if events_a.lock().unwrap().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        SyncEvent::PeerRouteUpdated {
+                            peer_id,
+                            display_name,
+                            active_addr: Some(active),
+                            addresses,
+                        } if peer_id == &peer_b.to_string()
+                            && !display_name.is_empty()
+                            && active != &dead_nic
+                            && !addresses.contains(&dead_nic)
+                    )
+                }) {
+                    connected_and_pruned = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            assert!(
+                connected_and_pruned,
+                "Peer A must automatically fail over from dead NIC to live NIC and prune dead NIC: {:?}",
+                events_a.lock().unwrap()
+            );
+
+            // Manual Bluetooth-style DisconnectPeer must close the link and emit is_connected=false.
+            tx_a.send(SyncCommand::DisconnectPeer {
+                peer_id: peer_b.to_string(),
+            })
+            .unwrap();
+            let disc_deadline = Instant::now() + Duration::from_secs(4);
+            let mut saw_disconnected = false;
+            while Instant::now() < disc_deadline {
+                if events_a.lock().unwrap().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        SyncEvent::PeerDiscovered { peer }
+                            if peer.peer_id == peer_b.to_string() && !peer.is_connected
+                    )
+                }) {
+                    saw_disconnected = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            assert!(
+                saw_disconnected,
+                "DisconnectPeer must disconnect immediately"
+            );
+
+            let _ = tx_a.send(SyncCommand::Shutdown);
+            let _ = tx_b.send(SyncCommand::Shutdown);
+            let _ = tokio::time::timeout(Duration::from_secs(2), task_a).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), task_b).await;
+        });
     }
 }

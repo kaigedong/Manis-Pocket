@@ -228,6 +228,35 @@ pub enum SyncEvent {
         conversation_id: String,
         access_mode: String,
     },
+    /// Emitted when a peer's reachable multi-NIC routes or active interface change.
+    #[serde(rename = "peer_route_updated")]
+    PeerRouteUpdated {
+        peer_id: String,
+        display_name: String,
+        active_addr: Option<String>,
+        addresses: Vec<String>,
+    },
+    /// Serverless direct P2P screen-share request received from a paired peer.
+    #[serde(rename = "screen_share_requested")]
+    ScreenShareRequested {
+        peer_id: String,
+        session_id: String,
+        requester_name: String,
+    },
+    /// Serverless direct P2P screen-share offer containing multi-NIC stream URLs.
+    #[serde(rename = "screen_share_offered")]
+    ScreenShareOffered {
+        peer_id: String,
+        session_id: String,
+        host_name: String,
+        urls: Vec<String>,
+        width: u32,
+        height: u32,
+        fps: u8,
+    },
+    /// Notification that a P2P screen-share session was stopped by either side.
+    #[serde(rename = "screen_share_stopped")]
+    ScreenShareStopped { peer_id: String, session_id: String },
 }
 
 /// Direct, paired-only clipboard state protocol.
@@ -311,6 +340,21 @@ pub enum ChatWireRequest {
         share_id: String,
         conversation_id: String,
         access_mode: String,
+    },
+    ScreenShareRequest {
+        session_id: String,
+        requester_name: String,
+    },
+    ScreenShareOffer {
+        session_id: String,
+        host_name: String,
+        urls: Vec<String>,
+        width: u32,
+        height: u32,
+        fps: u8,
+    },
+    ScreenShareStop {
+        session_id: String,
     },
 }
 

@@ -187,7 +187,7 @@ impl FileShare {
     }
 }
 
-/// A paired peer record including its trust tier.
+/// A paired peer record including its trust tier, multi-NIC route book, and auto-connect preference.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedPeerRecord {
     /// Remote libp2p peer ID.
@@ -198,6 +198,19 @@ pub struct PairedPeerRecord {
     pub is_admin: bool,
     /// Trust boundary (`self_device` vs `friend`).
     pub trust_tier: TrustTier,
+    /// All known reachable multiaddrs (LAN, ZeroTier, etc.) prioritized by route quality.
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    /// Most recent multiaddr that successfully established a connection.
+    #[serde(default)]
+    pub last_good_addr: Option<String>,
+    /// Whether to reconnect automatically when the peer is seen or on startup (Bluetooth-like).
+    #[serde(default = "default_auto_connect")]
+    pub auto_connect: bool,
+}
+
+fn default_auto_connect() -> bool {
+    true
 }
 
 /// A direct or group conversation persisted in SQLite.
@@ -290,6 +303,28 @@ pub enum ChatSyncEvent {
     ShareUpdated {
         /// Share identifier affected.
         share_id: String,
+    },
+    /// A serverless P2P screen-sharing offer arrived from a `SelfDevice` peer.
+    ScreenShareOffered {
+        /// Peer ID hosting the screen stream.
+        peer_id: String,
+        /// Stable session ID.
+        session_id: String,
+        /// Host device display name.
+        host_name: String,
+        /// Ordered direct multi-NIC frame URLs (zero intermediate server).
+        urls: Vec<String>,
+        /// Optional width hint in pixels.
+        width: u32,
+        /// Optional height hint in pixels.
+        height: u32,
+        /// Target refresh rate hint.
+        fps: u8,
+    },
+    /// A P2P screen-sharing session was stopped by either side.
+    ScreenShareStopped {
+        /// Session identifier that ended.
+        session_id: String,
     },
 }
 

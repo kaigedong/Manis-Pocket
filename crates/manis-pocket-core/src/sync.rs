@@ -9,15 +9,15 @@ use std::time::Duration;
 use base64::Engine;
 use manis_pocket_sync::register::{ClipboardValue, SHAREABLE_IMAGE_MIME};
 use manis_pocket_sync::{
-    ChatEnvelope, NetworkManager, ShareGrant, ShareRegistry, ShareServer, SharedState, SyncCommand,
-    SyncEvent, SyncState, configured_share_port,
+    ChatEnvelope, NetworkManager, ScreenGrant, ShareGrant, ShareRegistry, ShareServer, SharedState,
+    SyncCommand, SyncEvent, SyncState, build_screen_url, configured_share_port,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::chat::{
     ChatMessage, ChatSyncEvent, Conversation, ConversationKind, FileShare, MessageKind,
-    ShareAccessMode, dm_conversation_id, sanitize_file_name,
+    ShareAccessMode, TrustTier, dm_conversation_id, sanitize_file_name,
 };
 use crate::model::{ClipboardContent, ClipboardItem, CoreError};
 use crate::platform::ClipboardObserver;
@@ -40,6 +40,8 @@ pub struct SyncEngineConfig {
     pub initial_paired_peer_ids: Vec<String>,
     /// Subset of paired peer IDs permitted to sync clipboards (`self_device` only).
     pub initial_clipboard_peer_ids: Vec<String>,
+    /// Persisted multi-NIC route book per paired peer: `(peer_id, last_good_addr, addresses, auto_connect)`.
+    pub initial_peer_routes: Vec<(String, Option<String>, Vec<String>, bool)>,
     /// Optional path to persist clipboard register state.
     pub clipboard_store: Option<PathBuf>,
     /// Shared SQLite storage used to persist incoming chat & file transfers.
@@ -95,6 +97,7 @@ impl SyncEngine {
             stored_keypair,
             initial_paired_peer_ids,
             initial_clipboard_peer_ids,
+            initial_peer_routes,
             clipboard_store,
             storage,
             downloads_dir,
@@ -156,6 +159,8 @@ impl SyncEngine {
             }
         }
 
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+
         // Register the unified event callback — dispatches clipboard events to
         // `ClipboardObserver` and persists/notifies chat & file transfer events.
         {
@@ -165,6 +170,10 @@ impl SyncEngine {
             let chat_listener = chat_listener.clone();
             let local_peer_id_cb = local_peer_id.clone();
             let inbound_files = inbound_files.clone();
+            let command_tx_cb = command_tx.clone();
+            let share_registry_cb = share_registry.clone();
+            let share_port_cb = share_port.clone();
+            let device_name_cb = device_name.clone();
             state
                 .lock()
                 .unwrap()
@@ -426,12 +435,99 @@ impl SyncEngine {
                                     ChatSyncEvent::ShareUpdated { share_id },
                                 );
                             }
+                            SyncEvent::PeerRouteUpdated {
+                                peer_id,
+                                display_name,
+                                active_addr,
+                                addresses,
+                            } => {
+                                if let Ok(guard) = storage.lock() {
+                                    let name_opt = if display_name.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(display_name.as_str())
+                                    };
+                                    let _ = guard.update_peer_routes(
+                                        &peer_id,
+                                        name_opt,
+                                        active_addr.as_deref(),
+                                        &addresses,
+                                    );
+                                }
+                            }
+                            SyncEvent::ScreenShareRequested {
+                                peer_id,
+                                session_id,
+                                ..
+                            } => {
+                                // Security gate: only paired `SelfDevice` peers may view our screen.
+                                let allowed = storage
+                                    .lock()
+                                    .map(|g| {
+                                        g.get_peer_trust_tier(&peer_id) == TrustTier::SelfDevice
+                                    })
+                                    .unwrap_or(false);
+                                let port = share_port_cb.load(Ordering::Relaxed);
+                                if allowed && port > 0 {
+                                    let token = uuid::Uuid::new_v4().simple().to_string();
+                                    let expires_at =
+                                        chrono::Utc::now().timestamp_millis() + 2 * 60 * 60 * 1000;
+                                    share_registry_cb.register_screen(ScreenGrant {
+                                        session_id: session_id.clone(),
+                                        token: token.clone(),
+                                        expires_at: Some(expires_at),
+                                        revoked: false,
+                                    });
+                                    let hosts = resolve_advertised_hosts(&advertised_hosts_cb);
+                                    let urls: Vec<String> = hosts
+                                        .iter()
+                                        .map(|h| build_screen_url(h, port, &session_id, &token))
+                                        .collect();
+                                    let _ = command_tx_cb.send(SyncCommand::SendScreenShareOffer {
+                                        peer_id,
+                                        session_id,
+                                        host_name: device_name_cb.clone(),
+                                        urls,
+                                        width: 0,
+                                        height: 0,
+                                        fps: 6,
+                                    });
+                                }
+                            }
+                            SyncEvent::ScreenShareOffered {
+                                peer_id,
+                                session_id,
+                                host_name,
+                                urls,
+                                width,
+                                height,
+                                fps,
+                            } => {
+                                notify_chat(
+                                    &chat_listener,
+                                    ChatSyncEvent::ScreenShareOffered {
+                                        peer_id,
+                                        session_id,
+                                        host_name,
+                                        urls,
+                                        width,
+                                        height,
+                                        fps,
+                                    },
+                                );
+                            }
+                            SyncEvent::ScreenShareStopped { session_id, .. } => {
+                                share_registry_cb.revoke_screen(&session_id);
+                                notify_chat(
+                                    &chat_listener,
+                                    ChatSyncEvent::ScreenShareStopped { session_id },
+                                );
+                            }
                         }
                     }
                 }));
         }
 
-        let (command_tx, command_rx) = mpsc::unbounded_channel();
         let net_state = state.clone();
         let startup_observer = obs.clone();
         let server_registry = share_registry.clone();
@@ -484,9 +580,10 @@ impl SyncEngine {
                     return;
                 }
             };
-            // Restore paired peers & clipboard-allowed subset before pumping events.
+            // Restore paired peers, clipboard-allowed subset, and multi-NIC route book before pumping events.
             mgr.set_initial_paired_peers(initial_paired_peer_ids);
             mgr.set_initial_clipboard_peers(initial_clipboard_peer_ids);
+            mgr.set_initial_peer_routes(initial_peer_routes);
             rt.block_on(mgr.run());
         });
 
@@ -646,21 +743,48 @@ impl SyncEngine {
 
     /// Returns reachable IPv4 host addresses ordered with LAN interfaces first.
     pub fn advertised_hosts(&self) -> Vec<String> {
-        if let Ok(raw) = std::env::var("MANIS_POCKET_SHARE_HOST") {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return vec![trimmed.to_string()];
-            }
-        }
-        let hosts = self
-            .advertised_hosts
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        if hosts.is_empty() {
-            vec!["127.0.0.1".to_string()]
-        } else {
-            hosts
+        resolve_advertised_hosts(&self.advertised_hosts)
+    }
+
+    // ── Bluetooth-style connection lifecycle & serverless screen sharing ──
+
+    /// Manually connects to `peer_id` by probing all provided/saved interfaces sequentially.
+    pub fn connect_peer(&self, peer_id: String, addresses: Vec<String>) {
+        self.send(SyncCommand::ConnectPeer { peer_id, addresses });
+    }
+
+    /// Manually disconnects `peer_id` and pauses auto-reconnect until manually connected again.
+    pub fn disconnect_peer(&self, peer_id: String) {
+        self.send(SyncCommand::DisconnectPeer { peer_id });
+    }
+
+    /// Toggles automatic reconnection for `peer_id`.
+    pub fn set_peer_auto_connect(&self, peer_id: String, enabled: bool) {
+        self.send(SyncCommand::SetPeerAutoConnect { peer_id, enabled });
+    }
+
+    /// Requests a serverless P2P screen-sharing session from a connected `SelfDevice` peer.
+    pub fn request_screen_share(
+        &self,
+        peer_id: String,
+        session_id: String,
+        requester_name: String,
+    ) {
+        self.send(SyncCommand::RequestScreenShare {
+            peer_id,
+            session_id,
+            requester_name,
+        });
+    }
+
+    /// Stops an active P2P screen-sharing session locally (revoking the stream) and notifies `peer_id`.
+    pub fn stop_screen_share(&self, session_id: String, peer_id: Option<String>) {
+        self.share_registry.revoke_screen(&session_id);
+        if let Some(peer) = peer_id {
+            self.send(SyncCommand::StopScreenShare {
+                peer_id: peer,
+                session_id,
+            });
         }
     }
 
@@ -1152,6 +1276,21 @@ fn record_listening_ipv4(hosts: &Arc<Mutex<Vec<String>>>, multiaddr: &str) {
     {
         list.push(ip_str);
         list.sort_by_key(|addr| ipv4_priority(addr));
+    }
+}
+
+fn resolve_advertised_hosts(hosts: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    if let Ok(raw) = std::env::var("MANIS_POCKET_SHARE_HOST") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return vec![trimmed.to_string()];
+        }
+    }
+    let list = hosts.lock().map(|g| g.clone()).unwrap_or_default();
+    if list.is_empty() {
+        vec!["127.0.0.1".to_string()]
+    } else {
+        list
     }
 }
 

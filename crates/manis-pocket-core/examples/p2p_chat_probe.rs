@@ -164,6 +164,17 @@ fn main() {
                 ChatSyncEvent::ShareUpdated { share_id } => {
                     println!("CHAT share_updated share={share_id}");
                 }
+                ChatSyncEvent::ScreenShareOffered {
+                    session_id, urls, ..
+                } => {
+                    println!(
+                        "CHAT screen_offered session={session_id} url={}",
+                        urls.first().map(String::as_str).unwrap_or("")
+                    );
+                }
+                ChatSyncEvent::ScreenShareStopped { session_id } => {
+                    println!("CHAT screen_stopped session={session_id}");
+                }
             }
         }));
     }

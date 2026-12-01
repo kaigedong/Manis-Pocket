@@ -293,6 +293,29 @@ impl Storage {
                 .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
         }
 
+        if current_version < 10 {
+            // Multi-NIC route book + Bluetooth-like auto-connect preference per paired peer.
+            for sql in [
+                "ALTER TABLE sync_pairs ADD COLUMN addresses_json TEXT NOT NULL DEFAULT '[]'",
+                "ALTER TABLE sync_pairs ADD COLUMN last_good_addr TEXT",
+                "ALTER TABLE sync_pairs ADD COLUMN auto_connect INTEGER NOT NULL DEFAULT 1",
+            ] {
+                self.conn
+                    .execute(sql, [])
+                    .or_else(|e| {
+                        if e.to_string().contains("duplicate column name") {
+                            Ok(0)
+                        } else {
+                            Err(e)
+                        }
+                    })
+                    .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            }
+            self.conn
+                .execute("INSERT INTO schema_version (version) VALUES (10)", [])
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        }
+
         Ok(())
     }
 
@@ -350,7 +373,8 @@ impl Storage {
         Ok(())
     }
 
-    /// Returns all paired peers along with their trust tier.
+    /// Returns all paired peers along with their trust tier, multi-NIC route book,
+    /// and auto-connect preference.
     ///
     /// # Errors
     /// [`CoreError::Storage`] when the query fails.
@@ -358,7 +382,8 @@ impl Storage {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT peer_id, display_name, is_admin != 0, trust_tier
+                "SELECT peer_id, display_name, is_admin != 0, trust_tier,
+                        addresses_json, last_good_addr, auto_connect != 0
                  FROM sync_pairs
                  WHERE protocol_version >= 2
                  ORDER BY display_name",
@@ -367,11 +392,16 @@ impl Storage {
         let rows = stmt
             .query_map([], |row| {
                 let tier_str: String = row.get(3)?;
+                let addrs_json: String = row.get(4)?;
+                let addresses: Vec<String> = serde_json::from_str(&addrs_json).unwrap_or_default();
                 Ok(PairedPeerRecord {
                     peer_id: row.get(0)?,
                     display_name: row.get(1)?,
                     is_admin: row.get(2)?,
                     trust_tier: TrustTier::parse(&tier_str),
+                    addresses,
+                    last_good_addr: row.get(5)?,
+                    auto_connect: row.get(6)?,
                 })
             })
             .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
@@ -380,6 +410,47 @@ impl Storage {
             result.push(row.map_err(|e| CoreError::Storage { msg: e.to_string() })?);
         }
         Ok(result)
+    }
+
+    /// Updates a paired peer's cached multi-NIC route list, active address, and optional device name.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when serialization or SQLite write fails.
+    pub fn update_peer_routes(
+        &self,
+        peer_id: &str,
+        display_name: Option<&str>,
+        active_addr: Option<&str>,
+        addresses: &[String],
+    ) -> Result<(), CoreError> {
+        let clean_name = display_name.map(str::trim).filter(|s| !s.is_empty());
+        let addrs_json = serde_json::to_string(addresses)
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        self.conn
+            .execute(
+                "UPDATE sync_pairs
+                 SET display_name = COALESCE(?2, display_name),
+                     last_good_addr = COALESCE(?3, last_good_addr),
+                     addresses_json = CASE WHEN ?4 != '[]' THEN ?4 ELSE addresses_json END
+                 WHERE peer_id = ?1",
+                rusqlite::params![peer_id, clean_name, active_addr, addrs_json],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(())
+    }
+
+    /// Updates whether a paired peer auto-connects on startup and when reachable.
+    ///
+    /// # Errors
+    /// [`CoreError::Storage`] when the update fails.
+    pub fn set_peer_auto_connect(&self, peer_id: &str, enabled: bool) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "UPDATE sync_pairs SET auto_connect = ?2 WHERE peer_id = ?1",
+                rusqlite::params![peer_id, enabled as i32],
+            )
+            .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+        Ok(())
     }
 
     /// Updates a paired peer's trust tier (`self_device` vs `friend`).

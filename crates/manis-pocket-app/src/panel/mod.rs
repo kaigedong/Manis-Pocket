@@ -119,6 +119,10 @@ pub(crate) struct HistoryPanel {
     chat_scroll_handle: gpui::ScrollHandle,
     /// Scroll handle for the `共享` tab center.
     shares_scroll_handle: gpui::ScrollHandle,
+    /// Detected Phase 4 sidecar capabilities (`lan-mouse`, `RustDesk`, `Moonlight`, `VNC`).
+    collab_caps: crate::collab::CollabCapabilities,
+    /// Brief feedback banner inside the `共享` tab (KVM / screen-share actions).
+    collab_status_hint: Option<String>,
     /// Brief feedback banner above the composer (e.g. file send error or link copied).
     chat_status_hint: Option<String>,
     /// Temporarily disables popup auto-dismiss while a native file picker is open.
@@ -331,6 +335,8 @@ impl HistoryPanel {
             share_draft_mode: manis_pocket_core::chat::ShareAccessMode::ReadOnly,
             chat_scroll_handle: gpui::ScrollHandle::new(),
             shares_scroll_handle: gpui::ScrollHandle::new(),
+            collab_caps: crate::collab::CollabCapabilities::detect(),
+            collab_status_hint: None,
             chat_status_hint: None,
             suppress_popup_blur,
         }
@@ -363,6 +369,7 @@ impl HistoryPanel {
             }
         } else if tab == PanelTab::Shares {
             self.file_shares = self.history.list_file_shares().unwrap_or_default();
+            self.collab_caps = crate::collab::CollabCapabilities::detect();
         }
         cx.notify();
     }
@@ -727,6 +734,106 @@ impl HistoryPanel {
     pub(crate) fn copy_share_url(&mut self, url: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
         self.chat_status_hint = Some("已复制网络共享链接到剪贴板".to_string());
+        self.collab_status_hint = Some("已复制网络共享链接到剪贴板".to_string());
+        cx.notify();
+    }
+
+    fn build_kvm_peer_entries(&self) -> Vec<crate::collab::KvmPeerEntry> {
+        let edges = crate::collab::load_kvm_edges(&self.settings);
+        self.device_snapshot
+            .paired
+            .iter()
+            .map(|peer| crate::collab::KvmPeerEntry {
+                display_name: peer.label(),
+                host: sync_runtime::peer_lan_host(&peer.peer_id),
+                edge: edges.get(&peer.peer_id).copied().unwrap_or_default(),
+                is_self_device: peer.trust_tier == manis_pocket_core::chat::TrustTier::SelfDevice,
+            })
+            .collect()
+    }
+
+    /// Starts or stops the managed `lan-mouse` Software KVM sidecar process.
+    pub(crate) fn toggle_kvm_sidecar(&mut self, cx: &mut Context<Self>) {
+        self.collab_caps = crate::collab::CollabCapabilities::detect();
+        if crate::collab::kvm_status().running {
+            crate::collab::stop_kvm();
+            self.collab_status_hint = Some("已停止键鼠共享（lan-mouse）".to_string());
+        } else {
+            let entries = self.build_kvm_peer_entries();
+            let port = crate::collab::load_kvm_port(&self.settings);
+            match crate::collab::start_kvm(&storage_path(), port, &entries, &self.collab_caps) {
+                Ok(cfg) => {
+                    self.collab_status_hint =
+                        Some(format!("已启动 lan-mouse（配置：{}）", cfg.display()));
+                }
+                Err(err) => {
+                    self.collab_status_hint = Some(err);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Updates a `SelfDevice` peer's screen edge for Software KVM and hot-reloads `lan-mouse` if active.
+    pub(crate) fn set_kvm_peer_edge(
+        &mut self,
+        peer_id: String,
+        edge: crate::collab::KvmEdge,
+        cx: &mut Context<Self>,
+    ) {
+        crate::collab::save_kvm_edge(&mut self.settings, &storage_path(), &peer_id, edge);
+        if crate::collab::kvm_status().running {
+            let entries = self.build_kvm_peer_entries();
+            let port = crate::collab::load_kvm_port(&self.settings);
+            match crate::collab::start_kvm(&storage_path(), port, &entries, &self.collab_caps) {
+                Ok(_) => {
+                    self.collab_status_hint =
+                        Some(format!("已更新屏幕方位为「{}」并热重载 KVM", edge.label()));
+                }
+                Err(err) => {
+                    self.collab_status_hint = Some(err);
+                }
+            }
+        } else {
+            self.collab_status_hint = Some(format!("已保存屏幕方位：{}", edge.label()));
+        }
+        cx.notify();
+    }
+
+    /// Selects the preferred screen-sharing engine (`Auto` / `RustDesk` / `Moonlight` / `Vnc`).
+    pub(crate) fn set_screen_share_engine(
+        &mut self,
+        engine: crate::collab::ScreenShareEngine,
+        cx: &mut Context<Self>,
+    ) {
+        crate::collab::save_screen_engine(&mut self.settings, &storage_path(), engine);
+        self.collab_status_hint = Some(format!("屏幕共享引擎已切换为：{}", engine.label()));
+        cx.notify();
+    }
+
+    /// One-click remote display connection to a paired `SelfDevice` using its discovered LAN IP.
+    pub(crate) fn connect_peer_screen(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        self.collab_caps = crate::collab::CollabCapabilities::detect();
+        let is_self = self.device_snapshot.paired.iter().any(|p| {
+            p.peer_id == peer_id && p.trust_tier == manis_pocket_core::chat::TrustTier::SelfDevice
+        });
+        if !is_self {
+            self.collab_status_hint =
+                Some("出于安全隔离，仅支持连接「我的设备」的屏幕".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(host) = sync_runtime::peer_lan_host(&peer_id) else {
+            self.collab_status_hint =
+                Some("暂未获取到该设备的局域网 IP，请先确保设备在线".to_string());
+            cx.notify();
+            return;
+        };
+        let preferred = crate::collab::load_screen_engine(&self.settings);
+        match crate::collab::launch_screen_share(&host, preferred, &self.collab_caps) {
+            Ok(msg) => self.collab_status_hint = Some(msg),
+            Err(err) => self.collab_status_hint = Some(err),
+        }
         cx.notify();
     }
 
@@ -1793,14 +1900,22 @@ impl Render for HistoryPanel {
                 },
                 cx,
             ),
-            PanelTab::Shares => tabs::render_shares_tab(
-                &self.device_snapshot,
-                &self.settings,
-                &self.file_shares,
-                self.history.sync_share_port(),
-                &self.shares_scroll_handle,
-                cx,
-            ),
+            PanelTab::Shares => {
+                let kvm_status = crate::collab::kvm_status();
+                tabs::render_shares_tab(
+                    tabs::SharesViewProps {
+                        snapshot: &self.device_snapshot,
+                        settings: &self.settings,
+                        file_shares: &self.file_shares,
+                        share_port: self.history.sync_share_port(),
+                        collab_caps: &self.collab_caps,
+                        kvm_status: &kvm_status,
+                        collab_hint: self.collab_status_hint.as_deref(),
+                        scroll_handle: &self.shares_scroll_handle,
+                    },
+                    cx,
+                )
+            }
             PanelTab::Devices => {
                 tabs::render_devices_tab(&self.device_snapshot, &self.settings, cx)
             }

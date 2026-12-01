@@ -14,6 +14,7 @@ mod app_update;
 mod apps_linux;
 mod cli;
 mod clipboard;
+mod collab;
 mod control_api;
 mod icons;
 mod ignore;

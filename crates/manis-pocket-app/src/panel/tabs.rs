@@ -9,8 +9,9 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable};
-use manis_pocket_core::chat::{FileShare, format_byte_size};
+use manis_pocket_core::chat::{FileShare, TrustTier, format_byte_size};
 
+use crate::collab::{self, CollabCapabilities, KvmEdge, KvmRuntimeStatus, ScreenShareEngine};
 use crate::gpui::{
     self, AnyElement, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, div, px,
@@ -584,16 +585,34 @@ pub(crate) fn render_devices_tab(
     content.into_any_element()
 }
 
+/// View model passed into [`render_shares_tab`] from `HistoryPanel`.
+pub(crate) struct SharesViewProps<'a> {
+    pub(crate) snapshot: &'a DeviceSnapshot,
+    pub(crate) settings: &'a Settings,
+    pub(crate) file_shares: &'a [FileShare],
+    pub(crate) share_port: Option<u16>,
+    pub(crate) collab_caps: &'a CollabCapabilities,
+    pub(crate) kvm_status: &'a KvmRuntimeStatus,
+    pub(crate) collab_hint: Option<&'a str>,
+    pub(crate) scroll_handle: &'a ScrollHandle,
+}
+
 /// Renders the live `共享` tab (hosted & received HTTP Range / WebDAV network
-/// shares with instant RO/RW toggle and revocation, plus Phase 4 KVM/Screen roadmap).
+/// shares with instant RO/RW toggle and revocation, plus Phase 4 KVM/Screen controls).
 pub(crate) fn render_shares_tab(
-    snapshot: &DeviceSnapshot,
-    settings: &Settings,
-    file_shares: &[FileShare],
-    share_port: Option<u16>,
-    scroll_handle: &ScrollHandle,
+    props: SharesViewProps<'_>,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
+    let SharesViewProps {
+        snapshot,
+        settings,
+        file_shares,
+        share_port,
+        collab_caps,
+        kvm_status,
+        collab_hint,
+        scroll_handle,
+    } = props;
     let mut content = v_flex()
         .id("shares-tab-scroll")
         .size_full()
@@ -686,24 +705,392 @@ pub(crate) fn render_shares_tab(
         }
     }
 
+    if let Some(hint) = collab_hint
+        && !hint.is_empty()
+    {
+        content = content.child(
+            div()
+                .w_full()
+                .px_3p5()
+                .py_1p5()
+                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.06))
+                .border_b_1()
+                .border_color(gpui::black().opacity(0.06))
+                .text_size(px(11.5))
+                .text_color(gpui::rgb(INK_PRIMARY))
+                .child(SharedString::from(hint.to_string())),
+        );
+    }
+
     content = content
-        .child(section_label("协同扩展"))
-        .child(roadmap_row(
-            "share-cap-kvm",
-            IconName::Keyboard,
-            "键鼠共享（KVM）",
-            "集成 lan-mouse · Mac / Wayland 跨屏切换",
-            "Phase 4",
+        .child(section_label("键鼠共享（KVM · lan-mouse）"))
+        .child(render_kvm_section(
+            snapshot,
+            settings,
+            collab_caps,
+            kvm_status,
+            cx,
         ))
-        .child(roadmap_row(
-            "share-cap-screen",
-            IconName::Monitor,
-            "屏幕共享 / 远程控制",
-            "桥接 RustDesk / Sunshine · 免密一键直连",
-            "Phase 4",
+        .child(section_label("屏幕共享 / 远程控制"))
+        .child(render_screen_share_section(
+            snapshot,
+            settings,
+            collab_caps,
+            cx,
         ));
 
     content.into_any_element()
+}
+
+fn render_kvm_section(
+    snapshot: &DeviceSnapshot,
+    settings: &Settings,
+    caps: &CollabCapabilities,
+    kvm_status: &KvmRuntimeStatus,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
+    let edges = collab::load_kvm_edges(settings);
+    let port = collab::load_kvm_port(settings);
+    let self_peers: Vec<&PairedPeer> = snapshot
+        .paired
+        .iter()
+        .filter(|p| p.trust_tier == TrustTier::SelfDevice)
+        .collect();
+
+    let (status_label, status_bg, status_fg): (String, gpui::Hsla, gpui::Hsla) =
+        if kvm_status.running {
+            (
+                format!("运行中 · {} 台", kvm_status.active_clients),
+                gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.12),
+                gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)),
+            )
+        } else if caps.lan_mouse_bin.is_some() {
+            (
+                format!("就绪 · :{port}"),
+                gpui::black().opacity(0.05),
+                gpui::Hsla::from(gpui::rgb(INK_MUTED)),
+            )
+        } else {
+            (
+                "未安装 lan-mouse".to_string(),
+                gpui::black().opacity(0.05),
+                gpui::Hsla::from(gpui::rgb(INK_SUBTLE)),
+            )
+        };
+
+    let mut box_el = v_flex()
+        .w_full()
+        .border_b_1()
+        .border_color(gpui::black().opacity(0.06))
+        .child(
+            h_flex()
+                .w_full()
+                .px_3p5()
+                .py_2p5()
+                .gap_2p5()
+                .items_center()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.0))
+                        .rounded(px(7.0))
+                        .bg(if kvm_status.running {
+                            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.12)
+                        } else {
+                            gpui::black().opacity(0.04)
+                        })
+                        .text_color(if kvm_status.running {
+                            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN))
+                        } else {
+                            gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
+                        })
+                        .child(Icon::new(IconName::Keyboard).xsmall()),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(gpui::rgb(INK_PRIMARY))
+                                .child("跨屏键鼠协同（仅本人设备）"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(gpui::rgb(INK_SUBTLE))
+                                .child(if caps.lan_mouse_bin.is_some() {
+                                    "鼠标滑过屏幕边缘无缝切屏 · 崩溃与主程序隔离"
+                                } else {
+                                    collab::kvm_install_hint()
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(5.0))
+                        .bg(status_bg)
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(status_fg)
+                        .child(SharedString::from(status_label)),
+                )
+                .child(share_row_btn(
+                    "collab-kvm-toggle".to_string(),
+                    if kvm_status.running {
+                        "停止"
+                    } else {
+                        "启动"
+                    },
+                    !kvm_status.running && caps.lan_mouse_bin.is_some(),
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_kvm_sidecar(cx);
+                    }),
+                )),
+        );
+
+    if let Some(err) = &kvm_status.last_error {
+        box_el = box_el.child(
+            div()
+                .px_3p5()
+                .pb_2()
+                .text_size(px(11.0))
+                .text_color(gpui::rgb(0xD97706))
+                .child(SharedString::from(err.clone())),
+        );
+    }
+
+    if self_peers.is_empty() {
+        box_el = box_el.child(
+            div()
+                .px_3p5()
+                .pb_2p5()
+                .text_size(px(11.5))
+                .text_color(gpui::rgb(INK_SUBTLE))
+                .child("配对一台「我的设备」后，可在这里配置它在当前屏幕的左 / 右 / 上 / 下方位。"),
+        );
+    } else {
+        for peer in self_peers {
+            let current_edge = edges.get(&peer.peer_id).copied().unwrap_or_default();
+            let host = crate::sync_runtime::peer_lan_host(&peer.peer_id);
+            let subtitle = match &host {
+                Some(ip) => format!("{} · {ip}", peer.label()),
+                None => format!("{} · 等待局域网地址", peer.label()),
+            };
+            let mut edge_bar = h_flex().gap_1();
+            for edge in KvmEdge::ALL {
+                let selected = edge == current_edge;
+                let peer_id = peer.peer_id.clone();
+                edge_bar = edge_bar.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "kvm-edge-{}-{:?}",
+                            peer.peer_id, edge
+                        )))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .bg(if selected {
+                            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                        } else {
+                            gpui::black().opacity(0.045)
+                        })
+                        .text_color(if selected {
+                            gpui::white()
+                        } else {
+                            gpui::Hsla::from(gpui::rgb(INK_MUTED))
+                        })
+                        .hover(|s| {
+                            if selected {
+                                s.bg(gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.90))
+                            } else {
+                                s.bg(gpui::black().opacity(0.08))
+                            }
+                        })
+                        .child(edge.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_kvm_peer_edge(peer_id.clone(), edge, cx);
+                        })),
+                );
+            }
+            box_el = box_el.child(
+                h_flex()
+                    .w_full()
+                    .px_3p5()
+                    .pb_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(gpui::rgb(INK_MUTED))
+                            .child(SharedString::from(subtitle)),
+                    )
+                    .child(edge_bar),
+            );
+        }
+    }
+
+    box_el.into_any_element()
+}
+
+fn render_screen_share_section(
+    snapshot: &DeviceSnapshot,
+    settings: &Settings,
+    caps: &CollabCapabilities,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
+    let preferred = collab::load_screen_engine(settings);
+    let resolved = caps.resolve_engine(preferred);
+    let self_peers: Vec<&PairedPeer> = snapshot
+        .paired
+        .iter()
+        .filter(|p| p.trust_tier == TrustTier::SelfDevice)
+        .collect();
+
+    let mut engine_pills = h_flex().gap_1();
+    for engine in ScreenShareEngine::ALL {
+        let selected = engine == preferred;
+        let available = match engine {
+            ScreenShareEngine::Auto => true,
+            ScreenShareEngine::RustDesk => caps.rustdesk_bin.is_some(),
+            ScreenShareEngine::Moonlight => caps.moonlight_bin.is_some(),
+            ScreenShareEngine::Vnc => caps.vnc_supported,
+        };
+        engine_pills = engine_pills.child(
+            div()
+                .id(SharedString::from(format!(
+                    "screen-engine-{}",
+                    engine.as_str()
+                )))
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .bg(if selected {
+                    gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                } else {
+                    gpui::black().opacity(0.045)
+                })
+                .text_color(if selected {
+                    gpui::white()
+                } else if available {
+                    gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
+                } else {
+                    gpui::Hsla::from(gpui::rgb(INK_SUBTLE))
+                })
+                .child(engine.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_screen_share_engine(engine, cx);
+                })),
+        );
+    }
+
+    let mut box_el = v_flex().w_full().pb_2().child(
+        h_flex()
+            .w_full()
+            .px_3p5()
+            .py_2p5()
+            .gap_2p5()
+            .items_center()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(26.0))
+                    .rounded(px(7.0))
+                    .bg(gpui::black().opacity(0.04))
+                    .text_color(gpui::rgb(INK_PRIMARY))
+                    .child(Icon::new(IconName::Monitor).xsmall()),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(gpui::rgb(INK_PRIMARY))
+                            .child("免填 IP 一键远控"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(gpui::rgb(INK_SUBTLE))
+                            .child(SharedString::from(format!(
+                                "当前引擎：{}",
+                                resolved.label()
+                            ))),
+                    ),
+            )
+            .child(engine_pills),
+    );
+
+    if self_peers.is_empty() {
+        box_el = box_el.child(
+            div()
+                .px_3p5()
+                .pb_2()
+                .text_size(px(11.5))
+                .text_color(gpui::rgb(INK_SUBTLE))
+                .child("配对「我的设备」后可一键拉起远程屏幕（自动填入局域网 IP）。"),
+        );
+    } else {
+        for peer in self_peers {
+            let host = crate::sync_runtime::peer_lan_host(&peer.peer_id);
+            let peer_id = peer.peer_id.clone();
+            let peer_name = peer.label();
+            let detail = match &host {
+                Some(ip) => format!("{peer_name} · {ip}"),
+                None => format!("{peer_name} · 未发现局域网 IP"),
+            };
+            box_el = box_el.child(
+                h_flex()
+                    .w_full()
+                    .px_3p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(gpui::rgb(INK_PRIMARY))
+                            .child(SharedString::from(detail)),
+                    )
+                    .child(share_row_btn(
+                        format!("screen-connect-{}", peer.peer_id),
+                        "连接屏幕",
+                        host.is_some(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.connect_peer_screen(peer_id.clone(), cx);
+                        }),
+                    )),
+            );
+        }
+    }
+
+    box_el.into_any_element()
 }
 
 fn render_share_center_row(share: &FileShare, cx: &mut gpui::Context<HistoryPanel>) -> AnyElement {
@@ -991,7 +1378,10 @@ pub(crate) fn render_minimal_footer(
                         .cursor_pointer()
                         .hover(|style| style.text_color(gpui::rgb(INK_PRIMARY)))
                         .child("退出")
-                        .on_click(cx.listener(|_, _, _, cx| cx.quit())),
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            crate::collab::stop_kvm();
+                            cx.quit();
+                        })),
                 ),
         )
         .into_any_element()
@@ -1069,66 +1459,6 @@ fn inset_row(
     }
 
     row.on_click(on_click).into_any_element()
-}
-
-fn roadmap_row(
-    id: &'static str,
-    icon: IconName,
-    title: &'static str,
-    subtitle: &'static str,
-    phase: &'static str,
-) -> AnyElement {
-    h_flex()
-        .id(id)
-        .w_full()
-        .px_3p5()
-        .py_2p5()
-        .gap_2p5()
-        .items_center()
-        .border_b_1()
-        .border_color(gpui::black().opacity(0.06))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(24.0))
-                .rounded(px(6.0))
-                .bg(gpui::black().opacity(0.04))
-                .text_color(gpui::rgb(INK_MUTED))
-                .child(Icon::new(icon).xsmall()),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap(px(1.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(gpui::rgb(INK_PRIMARY))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(gpui::rgb(INK_SUBTLE))
-                        .child(subtitle),
-                ),
-        )
-        .child(
-            div()
-                .px_2()
-                .py_0p5()
-                .rounded(px(5.0))
-                .bg(gpui::black().opacity(0.045))
-                .text_size(px(10.5))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(gpui::rgb(INK_MUTED))
-                .child(phase),
-        )
-        .into_any_element()
 }
 
 fn empty_guidance_block(
@@ -1221,11 +1551,13 @@ mod tests {
                 peer_id: "peer-1".into(),
                 display_name: "Mac mini".into(),
                 is_connected: true,
+                lan_host: Some("192.168.3.10".into()),
             },
             DiscoveredPeer {
                 peer_id: "peer-3".into(),
                 display_name: "Studio".into(),
                 is_connected: false,
+                lan_host: None,
             },
         ];
 

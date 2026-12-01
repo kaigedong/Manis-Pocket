@@ -44,6 +44,8 @@ pub(crate) struct DiscoveredPeer {
     pub(crate) peer_id: String,
     pub(crate) display_name: String,
     pub(crate) is_connected: bool,
+    /// Best reachable LAN IPv4 extracted from libp2p multiaddrs (for Phase 4 KVM / screen share).
+    pub(crate) lan_host: Option<String>,
 }
 
 /// A pairing request waiting for the user to compare the code and answer.
@@ -114,6 +116,48 @@ pub(crate) fn forget_pairing(peer_id: &str) {
     }
 }
 
+/// Returns the best discovered LAN IPv4 address for `peer_id`, if known.
+pub(crate) fn peer_lan_host(peer_id: &str) -> Option<String> {
+    DISCOVERED
+        .lock()
+        .ok()?
+        .iter()
+        .find(|peer| peer.peer_id == peer_id)
+        .and_then(|peer| peer.lan_host.clone())
+}
+
+/// Extracts the highest-priority non-loopback IPv4 host from a slice of libp2p multiaddrs.
+pub(crate) fn extract_preferred_lan_ipv4(addresses: &[String]) -> Option<String> {
+    let mut best: Option<(u8, String)> = None;
+    for addr in addresses {
+        let mut parts = addr.split('/');
+        while let Some(seg) = parts.next() {
+            if seg == "ip4" {
+                if let Some(raw_ip) = parts.next()
+                    && let Ok(ip) = raw_ip.parse::<std::net::Ipv4Addr>()
+                    && !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_link_local()
+                {
+                    let octets = ip.octets();
+                    let rank = match octets {
+                        [192, 168, ..] => 0,
+                        [172, b, ..] if (16..=31).contains(&b) => 1,
+                        [10, ..] => 2,
+                        _ => 3,
+                    };
+                    let candidate = (rank, ip.to_string());
+                    if best.as_ref().is_none_or(|cur| candidate.0 < cur.0) {
+                        best = Some(candidate);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    best.map(|(_, ip)| ip)
+}
+
 /// Records a discovered peer. `upsert` keeps the display name and connection state
 /// of a device that mDNS reports repeatedly.
 fn remember_discovered(peer: DiscoveredPeer) {
@@ -122,6 +166,9 @@ fn remember_discovered(peer: DiscoveredPeer) {
             Some(known) => {
                 if !peer.display_name.is_empty() {
                     known.display_name = peer.display_name;
+                }
+                if peer.lan_host.is_some() {
+                    known.lan_host = peer.lan_host;
                 }
                 known.is_connected = peer.is_connected;
             }
@@ -252,10 +299,12 @@ impl ClipboardObserver for AppObserver {
             "[sync] peer {display_name} ({peer_id}) connected={is_connected} addrs={}",
             addresses.join(",")
         );
+        let lan_host = extract_preferred_lan_ipv4(&addresses);
         remember_discovered(DiscoveredPeer {
             peer_id,
             display_name,
             is_connected,
+            lan_host,
         });
         self.notify(SyncNotice::PeersChanged);
     }
@@ -457,11 +506,13 @@ mod tests {
             peer_id: peer_id.into(),
             display_name: String::new(),
             is_connected: false,
+            lan_host: Some("192.168.3.12".into()),
         });
         remember_discovered(DiscoveredPeer {
             peer_id: peer_id.into(),
             display_name: "Pixel".into(),
             is_connected: true,
+            lan_host: None,
         });
         let listed: Vec<DiscoveredPeer> = discovered_peers()
             .into_iter()
@@ -470,6 +521,16 @@ mod tests {
         assert_eq!(listed.len(), 1, "mDNS reports a peer repeatedly");
         assert_eq!(listed[0].display_name, "Pixel");
         assert!(listed[0].is_connected);
+        assert_eq!(listed[0].lan_host.as_deref(), Some("192.168.3.12"));
+
+        assert_eq!(
+            extract_preferred_lan_ipv4(&[
+                "/ip4/127.0.0.1/tcp/31774".into(),
+                "/ip4/10.147.20.140/tcp/31774".into(),
+                "/ip4/192.168.3.12/tcp/31774".into(),
+            ]),
+            Some("192.168.3.12".into())
+        );
 
         forget_discovered(peer_id);
         assert!(

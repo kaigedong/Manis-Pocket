@@ -381,7 +381,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pocket_update_setting",
-            "description": "Update a validated Manis Pocket setting (searchMode, sortBy, pinsPosition, popupPosition, historySize, unlimitedHistory, pasteByDefault, saveImages, saveText, showFooter, showSearch, showTitle, syncEnabled).",
+            "description": "Update a validated Manis Pocket setting (searchMode, sortBy, pinsPosition, popupPosition, historySize, unlimitedHistory, pasteByDefault, saveImages, saveText, showFooter, showSearch, showTitle, syncEnabled, syncDeviceName).",
             "inputSchema": {
                 "type": "object",
                 "required": ["key", "value"],

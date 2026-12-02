@@ -116,7 +116,19 @@ impl Settings {
     pub fn load(database_path: &str) -> Self {
         let path = settings_path(database_path);
         if let Some(raw) = read_raw(&path) {
-            return Self::from_raw(&raw);
+            let mut settings = Self::from_raw(&raw);
+            // Upgrade legacy macOS/Windows configs that fell back to the app name
+            // `"Manis Pocket"` before OS computer-name detection was wired up.
+            if settings.sync_device_name.trim().is_empty()
+                || settings.sync_device_name == "Manis Pocket"
+            {
+                let detected = default_device_name();
+                if detected != settings.sync_device_name {
+                    settings.sync_device_name = detected;
+                    settings.save(database_path);
+                }
+            }
+            return settings;
         }
 
         let mut settings = Self::default();
@@ -396,16 +408,62 @@ fn split_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn default_device_name() -> String {
-    std::env::var("HOSTNAME")
-        .ok()
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|name| name.trim().to_string())
-        })
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "Manis Pocket".to_string())
+pub(crate) fn default_device_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        for key in ["ComputerName", "LocalHostName"] {
+            if let Ok(output) = std::process::Command::new("scutil")
+                .args(["--get", key])
+                .output()
+                && output.status.success()
+            {
+                let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Ok(name) = std::env::var("COMPUTERNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    if let Ok(name) = std::env::var("HOSTNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    #[cfg(unix)]
+    if let Ok(output) = std::process::Command::new("hostname").arg("-s").output()
+        && output.status.success()
+    {
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+
+    if cfg!(target_os = "macos") {
+        "Mac".to_string()
+    } else if cfg!(target_os = "windows") {
+        "Windows".to_string()
+    } else {
+        "Linux".to_string()
+    }
 }
 
 fn truthy(value: &str) -> bool {

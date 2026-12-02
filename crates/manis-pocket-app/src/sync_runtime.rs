@@ -496,6 +496,58 @@ impl ClipboardObserver for AppObserver {
     }
 }
 
+/// On macOS 15+, ad-hoc signed updates change the app's Mach-O UUID. Until an
+/// outbound unicast LAN socket triggers `nehelper`, kernel NECP silently drops
+/// mDNS UDP 5353 packets on sockets opened at launch. A brief LAN probe before
+/// starting libp2p lets `nehelper` refresh its cached UUID so discovery works
+/// on the very first launch after an update.
+#[cfg(target_os = "macos")]
+fn warmup_macos_local_network() {
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+    use std::time::Duration;
+
+    // Discover our primary private LAN IPv4 via a non-routed UDP connect trick
+    // (does not emit packets on the wire).
+    let local_lan_ip = UdpSocket::bind("0.0.0.0:0").ok().and_then(|sock| {
+        sock.connect("192.168.1.1:80")
+            .or_else(|_| sock.connect("10.0.0.1:80"))
+            .ok()?;
+        match sock.local_addr().ok()?.ip() {
+            std::net::IpAddr::V4(ip)
+                if !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_link_local()
+                    && !is_fake_ip_tun_ipv4(ip) =>
+            {
+                Some(ip)
+            }
+            _ => None,
+        }
+    });
+    let Some(ip) = local_lan_ip else {
+        return;
+    };
+    let octets = ip.octets();
+    let gateway = Ipv4Addr::new(octets[0], octets[1], octets[2], 1);
+    let target = SocketAddr::from((gateway, 9));
+    match TcpStream::connect_timeout(&target, Duration::from_millis(180)) {
+        Ok(_) => {}
+        Err(err) => {
+            // `EHOSTUNREACH` / `EACCES` / `EPERM` on a local gateway right after
+            // an ad-hoc update indicates `nehelper` just invalidated the stale
+            // Mach-O UUID cache and is re-populating it (~500-600ms).
+            let raw = err.raw_os_error();
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::HostUnreachable
+            ) || matches!(raw, Some(65 | 13 | 1))
+            {
+                std::thread::sleep(Duration::from_millis(750));
+            }
+        }
+    }
+}
+
 /// Starts the process-wide sync engine once when `settings.sync_enabled` is true.
 /// Calling it again while already running is a no-op so opening/closing popup
 /// windows never spawns duplicate swarms or leaks sockets.
@@ -550,12 +602,26 @@ pub fn ensure_started(history: Arc<HistoryManager>, settings: &Settings) -> bool
         unlimited: settings.unlimited_history,
         tx: None,
     });
+    let device_name = settings.sync_device_name.clone();
+    let device_id = settings.sync_device_id.clone();
 
-    match history.start_sync(
-        settings.sync_device_name.clone(),
-        settings.sync_device_id.clone(),
-        observer,
-    ) {
+    #[cfg(target_os = "macos")]
+    {
+        std::thread::spawn(move || {
+            warmup_macos_local_network();
+            if !RUNNING.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err(error) = history.start_sync(device_name, device_id, observer) {
+                RUNNING.store(false, Ordering::Release);
+                eprintln!("sync disabled: could not start engine: {error:?}");
+            }
+        });
+        true
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    match history.start_sync(device_name, device_id, observer) {
         Ok(()) => true,
         Err(error) => {
             RUNNING.store(false, Ordering::Release);
@@ -563,6 +629,15 @@ pub fn ensure_started(history: Arc<HistoryManager>, settings: &Settings) -> bool
             eprintln!("sync disabled: could not start engine: {error:?}");
             false
         }
+    }
+}
+
+/// Restarts the sync engine (when enabled) so changes like a renamed device
+/// propagate immediately via libp2p Identify.
+pub fn restart(history: Arc<HistoryManager>, settings: &Settings) {
+    stop(&history);
+    if settings.sync_enabled {
+        ensure_started(history, settings);
     }
 }
 

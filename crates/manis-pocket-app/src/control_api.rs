@@ -370,7 +370,7 @@ fn bind_private_socket(path: &Path) -> Option<UnixListener> {
 fn handle_client(
     stream: UnixStream,
     database: &str,
-    history: &HistoryManager,
+    history: &Arc<HistoryManager>,
     on_mutate: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
@@ -483,13 +483,23 @@ fn send_request(database: &str, request: &ControlRequest) -> Option<ControlRespo
 fn dispatch_request_line(
     line: &str,
     database: &str,
-    history: &HistoryManager,
+    history: &Arc<HistoryManager>,
     on_mutate: &Arc<dyn Fn() + Send + Sync>,
 ) -> ControlResponse {
     match serde_json::from_str::<ControlRequest>(line) {
         Ok(request) => {
             let response =
                 execute_with_manager(history, database, ResponseSource::LiveApp, &request);
+            if response.ok
+                && matches!(
+                    &request,
+                    ControlRequest::SettingsSet(params)
+                        if matches!(params.key.as_str(), "syncDeviceName" | "syncEnabled")
+                )
+            {
+                let updated = Settings::load(database);
+                sync_runtime::restart(Arc::clone(history), &updated);
+            }
             if response.ok && request.is_mutating() {
                 on_mutate();
             }
@@ -1286,8 +1296,17 @@ fn handle_settings_set(
         "syncEnabled" => expect_bool(key, &params.value).map(|v| {
             settings.sync_enabled = v;
         }),
+        "syncDeviceName" => expect_string(key, &params.value).and_then(|value| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 64 {
+                Err("'syncDeviceName' must be between 1 and 64 characters".to_owned())
+            } else {
+                settings.sync_device_name = trimmed.to_owned();
+                Ok(())
+            }
+        }),
         other => Err(format!(
-            "unsupported setting '{other}'; supported keys: searchMode, sortBy, pinsPosition, popupPosition, historySize, unlimitedHistory, pasteByDefault, saveImages, saveText, showFooter, showSearch, showTitle, syncEnabled"
+            "unsupported setting '{other}'; supported keys: searchMode, sortBy, pinsPosition, popupPosition, historySize, unlimitedHistory, pasteByDefault, saveImages, saveText, showFooter, showSearch, showTitle, syncEnabled, syncDeviceName"
         )),
     };
 

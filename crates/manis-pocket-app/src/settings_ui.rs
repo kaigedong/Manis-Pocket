@@ -10,7 +10,8 @@ use gpui::{
     AnyElement, App, Context, InteractiveElement, IntoElement, SharedString, Window, div, px,
 };
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::Sizable;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
@@ -83,6 +84,9 @@ pub struct SettingsView {
     pane: Pane,
     /// Shared app updater state for the About & Updates pane and sidebar badge.
     updater: Option<gpui::Entity<UpdateStore>>,
+    /// Editable local device name shown to nearby and paired peers.
+    device_name_input: gpui::Entity<InputState>,
+    device_name_hint: Option<String>,
     /// Diagnostic-only field: lets the same input component be tried in a normal
     /// window, which tells apart "the panel window" from "the text element".
     probe: Option<gpui::Entity<InputState>>,
@@ -96,6 +100,24 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let settings = Settings::load(&database_path);
+        let initial_name = settings.sync_device_name.clone();
+        let device_name_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder(SharedString::from("输入本机设备名称"));
+            input.set_value(SharedString::from(initial_name), window, cx);
+            input
+        });
+        cx.subscribe_in(
+            &device_name_input,
+            window,
+            |this: &mut Self, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_device_name(cx);
+                }
+            },
+        )
+        .detach();
         let probe = std::env::var("MANIS_POCKET_IME_PROBE")
             .ok()
             .map(|_| cx.new(|cx| InputState::new(window, cx).placeholder("IME test")));
@@ -114,17 +136,39 @@ impl SettingsView {
             }
         }
         Self {
-            settings: Settings::load(&database_path),
+            settings,
             database_path,
             history,
             pane,
             updater,
+            device_name_input,
+            device_name_hint: None,
             probe,
         }
     }
 
     fn save(&self) {
         self.settings.save(&self.database_path);
+    }
+
+    fn save_device_name(&mut self, cx: &mut Context<Self>) {
+        let raw = self.device_name_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.device_name_hint = Some("设备名称不能为空".to_string());
+            cx.notify();
+            return;
+        }
+        let trimmed: String = raw.chars().take(64).collect();
+        if trimmed == self.settings.sync_device_name {
+            self.device_name_hint = Some("名称未变化".to_string());
+            cx.notify();
+            return;
+        }
+        self.settings.sync_device_name = trimmed;
+        self.save();
+        crate::sync_runtime::restart(self.history.clone(), &self.settings);
+        self.device_name_hint = Some("已保存，正在向附近设备广播新名称".to_string());
+        cx.notify();
     }
 
     pub fn set_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
@@ -708,10 +752,51 @@ impl SettingsView {
                 // commands are no-ops, so a toggle here would be a control that
                 // changes nothing. Say so instead of pretending.
                 rows.push(note("设备在局域网内始终可见（mDNS）"));
-                rows.push(note(format!(
-                    "本机设备名：{}",
-                    self.settings.sync_device_name
-                )));
+                rows.push(
+                    v_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(gpui::black().opacity(0.6))
+                                .child("本机设备名（显示在附近发现和配对列表中）"),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(Input::new(&self.device_name_input).xsmall()),
+                                )
+                                .child(
+                                    div()
+                                        .id("sync-device-name-save")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(5.0))
+                                        .bg(gpui::rgb(0x0A84FF))
+                                        .text_xs()
+                                        .text_color(gpui::white())
+                                        .cursor_pointer()
+                                        .child("保存")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_device_name(cx);
+                                        })),
+                                ),
+                        )
+                        .children(self.device_name_hint.clone().map(|hint| {
+                            div()
+                                .text_xs()
+                                .text_color(gpui::rgb(0x0A84FF))
+                                .child(SharedString::from(hint))
+                        }))
+                        .into_any_element(),
+                );
                 // Whether the engine is actually running, and the last thing that
                 // went wrong — otherwise a failed sync is only visible in a log.
                 let status = crate::sync_runtime::status();

@@ -19,6 +19,7 @@ mod control_api;
 mod icons;
 mod ignore;
 mod ipc;
+mod kvm;
 mod mcp;
 mod panel;
 mod peers;
@@ -914,7 +915,10 @@ fn main() -> std::process::ExitCode {
                                     store.update(cx, |updater, cx| updater.check_for_update(cx));
                                 }
                             }),
-                            tray::TrayCommand::Quit => cx.update(|cx| cx.quit()),
+                            tray::TrayCommand::Quit => {
+                                collab::stop_kvm();
+                                cx.update(|cx| cx.quit());
+                            }
                         }
                     }
 

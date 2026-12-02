@@ -70,6 +70,12 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Manis Pocket uses the local network to discover and sync clipboards, files, screen sharing, and keyboard/mouse control with your nearby devices.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_p2p._udp</string>
+  </array>
 </dict>
 </plist>
 PLIST

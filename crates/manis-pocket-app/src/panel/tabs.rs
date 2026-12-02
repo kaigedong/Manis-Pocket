@@ -12,7 +12,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable};
 use manis_pocket_core::chat::{FileShare, TrustTier, format_byte_size};
 
-use crate::collab::{self, CollabCapabilities, KvmEdge, KvmRuntimeStatus, ScreenShareEngine};
+use crate::collab::{self, KvmEdge, KvmRuntimeStatus};
 use crate::gpui::{
     self, AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, div, px,
@@ -867,14 +867,13 @@ pub(crate) struct SharesViewProps<'a> {
     pub(crate) settings: &'a Settings,
     pub(crate) file_shares: &'a [FileShare],
     pub(crate) share_port: Option<u16>,
-    pub(crate) collab_caps: &'a CollabCapabilities,
     pub(crate) kvm_status: &'a KvmRuntimeStatus,
     pub(crate) collab_hint: Option<&'a str>,
     pub(crate) scroll_handle: &'a ScrollHandle,
 }
 
 /// Renders the live `共享` tab (hosted & received HTTP Range / WebDAV network
-/// shares with instant RO/RW toggle and revocation, plus Phase 4 KVM/Screen controls).
+/// shares with instant RO/RW toggle and revocation, plus built-in KVM & P2P screen controls).
 pub(crate) fn render_shares_tab(
     props: SharesViewProps<'_>,
     cx: &mut gpui::Context<HistoryPanel>,
@@ -884,7 +883,6 @@ pub(crate) fn render_shares_tab(
         settings,
         file_shares,
         share_port,
-        collab_caps,
         kvm_status,
         collab_hint,
         scroll_handle,
@@ -999,21 +997,10 @@ pub(crate) fn render_shares_tab(
     }
 
     content = content
-        .child(section_label("键鼠共享（KVM · lan-mouse）"))
-        .child(render_kvm_section(
-            snapshot,
-            settings,
-            collab_caps,
-            kvm_status,
-            cx,
-        ))
+        .child(section_label("键鼠共享（内置 P2P KVM）"))
+        .child(render_kvm_section(snapshot, settings, kvm_status, cx))
         .child(section_label("屏幕共享 / 远程控制"))
-        .child(render_screen_share_section(
-            snapshot,
-            settings,
-            collab_caps,
-            cx,
-        ));
+        .child(render_screen_share_section(snapshot, cx));
 
     content.into_any_element()
 }
@@ -1021,7 +1008,6 @@ pub(crate) fn render_shares_tab(
 fn render_kvm_section(
     snapshot: &DeviceSnapshot,
     settings: &Settings,
-    caps: &CollabCapabilities,
     kvm_status: &KvmRuntimeStatus,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
@@ -1036,21 +1022,15 @@ fn render_kvm_section(
     let (status_label, status_bg, status_fg): (String, gpui::Hsla, gpui::Hsla) =
         if kvm_status.running {
             (
-                format!("运行中 · {} 台", kvm_status.active_clients),
+                format!("运行中 · :{port} · {} 台", kvm_status.active_peers),
                 gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.12),
                 gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)),
             )
-        } else if caps.lan_mouse_bin.is_some() {
-            (
-                format!("就绪 · :{port}"),
-                gpui::black().opacity(0.05),
-                gpui::Hsla::from(gpui::rgb(INK_MUTED)),
-            )
         } else {
             (
-                "未安装 lan-mouse".to_string(),
+                format!("已内置 · :{port}"),
                 gpui::black().opacity(0.05),
-                gpui::Hsla::from(gpui::rgb(INK_SUBTLE)),
+                gpui::Hsla::from(gpui::rgb(INK_MUTED)),
             )
         };
 
@@ -1099,11 +1079,9 @@ fn render_kvm_section(
                             div()
                                 .text_size(px(11.0))
                                 .text_color(gpui::rgb(INK_SUBTLE))
-                                .child(if caps.lan_mouse_bin.is_some() {
-                                    "鼠标滑过屏幕边缘无缝切屏 · 崩溃与主程序隔离"
-                                } else {
-                                    collab::kvm_install_hint()
-                                }),
+                                .child(
+                                    "内置原生键鼠引擎 · 鼠标滑过边缘无缝切屏 · Ctrl+Alt+Esc 释放",
+                                ),
                         ),
                 )
                 .child(
@@ -1124,9 +1102,9 @@ fn render_kvm_section(
                     } else {
                         "启动"
                     },
-                    !kvm_status.running && caps.lan_mouse_bin.is_some(),
+                    !kvm_status.running,
                     cx.listener(|this, _, _, cx| {
-                        this.toggle_kvm_sidecar(cx);
+                        this.toggle_kvm(cx);
                     }),
                 )),
         );
@@ -1226,58 +1204,13 @@ fn render_kvm_section(
 
 fn render_screen_share_section(
     snapshot: &DeviceSnapshot,
-    settings: &Settings,
-    caps: &CollabCapabilities,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
-    let preferred = collab::load_screen_engine(settings);
     let self_peers: Vec<&PairedPeer> = snapshot
         .paired
         .iter()
         .filter(|p| p.trust_tier == TrustTier::SelfDevice)
         .collect();
-
-    let mut engine_pills = h_flex().gap_1();
-    for engine in ScreenShareEngine::ALL {
-        let selected = engine == preferred;
-        let available = caps.is_available(engine);
-        engine_pills = engine_pills.child(
-            div()
-                .id(SharedString::from(format!(
-                    "screen-engine-{}",
-                    engine.as_str()
-                )))
-                .px_1p5()
-                .py_0p5()
-                .rounded(px(5.0))
-                .cursor_pointer()
-                .text_size(px(10.5))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .bg(if selected {
-                    gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
-                } else {
-                    gpui::black().opacity(0.045)
-                })
-                .text_color(if selected {
-                    gpui::white()
-                } else if available {
-                    gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
-                } else {
-                    gpui::Hsla::from(gpui::rgb(INK_SUBTLE))
-                })
-                .child(engine.label())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_screen_share_engine(engine, cx);
-                })),
-        );
-    }
-
-    let engine_subtitle = match preferred {
-        ScreenShareEngine::NativeP2p => "无中转服务器 · P2P 多网卡直连（LAN / ZeroTier）",
-        ScreenShareEngine::Vnc => "可选直连外部客户端 · 系统 VNC",
-        ScreenShareEngine::Moonlight => "可选直连外部客户端 · Moonlight",
-        ScreenShareEngine::RustDesk => "可选直连外部客户端 · RustDesk 直连 IP",
-    };
 
     let mut box_el = v_flex().w_full().pb_2().child(
         h_flex()
@@ -1306,16 +1239,28 @@ fn render_screen_share_section(
                             .text_size(px(12.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(gpui::rgb(INK_PRIMARY))
-                            .child("免中转服务器 · 屏幕共享"),
+                            .child("内置 P2P 屏幕共享（免中转服务器）"),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(gpui::rgb(INK_SUBTLE))
-                            .child(engine_subtitle),
+                            .child(
+                                "端到端 P2P 多网卡直连（LAN / 虚拟局域网）· 无需任何第三方客户端",
+                            ),
                     ),
             )
-            .child(engine_pills),
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(5.0))
+                    .bg(gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.12))
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(gpui::rgb(ACCENT_BLUE))
+                    .child("内置直连"),
+            ),
     );
 
     if self_peers.is_empty() {
@@ -1339,11 +1284,7 @@ fn render_screen_share_section(
                 None if peer.is_online => format!("{peer_name} · 已连接"),
                 None => format!("{peer_name} · 未连接"),
             };
-            let primary = if preferred == ScreenShareEngine::NativeP2p {
-                peer.is_online
-            } else {
-                host.is_some()
-            };
+            let primary = peer.is_online;
             box_el = box_el.child(
                 h_flex()
                     .w_full()

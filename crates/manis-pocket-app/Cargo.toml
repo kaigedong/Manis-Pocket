@@ -43,8 +43,15 @@ ksni = { version = "0.3.7", features = ["blocking"] }
 # way. Both crates are already in the tree through gpui, so this costs no new
 # downloads.
 resvg = "0.46"
-# Pure-Rust X11 screen capture for WebRTC host mode (no extra C system headers).
-x11rb = { version = "0.13", features = ["shm"] }
+# Pure-Rust X11 screen capture & XTest KVM fallback (no extra C system headers).
+x11rb = { version = "0.13", features = ["shm", "xtest"] }
+# Zero-permission Wayland KVM (Hyprland/wlroots virtual pointer, virtual keyboard,
+# layer-shell edge capture, pointer constraints & relative pointer — same approach as lan-mouse).
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+xkbcommon = "0.8"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 # Native clipboard & tray on macOS and Windows; Wayland uses wl-clipboard + D-Bus ksni.

@@ -21,6 +21,12 @@ use ureq::{Agent, ResponseExt as _};
 
 const RELEASES_API: &str =
     "https://api.github.com/repos/kaigedong/Manis-Pocket/releases?per_page=20";
+const APPCAST_FEED_URLS: [&str; 2] = [
+    "https://raw.githubusercontent.com/kaigedong/Manis-Pocket/feeds/appcast-beta.xml",
+    "https://raw.githubusercontent.com/kaigedong/Manis-Pocket/feeds/appcast.xml",
+];
+const ALLOWED_DOWNLOAD_PREFIX: &str =
+    "https://github.com/kaigedong/Manis-Pocket/releases/download/";
 pub(crate) const REPOSITORY_URL: &str = "https://github.com/kaigedong/Manis-Pocket";
 const MACOS_ASSET_NAME: &str = "ManisPocket.app.zip";
 const MAX_RELEASE_METADATA_BYTES: u64 = 1024 * 1024;
@@ -38,7 +44,7 @@ struct Version([u64; 3]);
 pub(crate) struct ReleaseAsset {
     pub(crate) name: String,
     pub(crate) download_url: String,
-    pub(crate) sha256: String,
+    pub(crate) sha256: Option<String>,
     pub(crate) size: Option<u64>,
 }
 
@@ -88,6 +94,9 @@ impl DownloadProgress {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AppUpdateError {
     NetworkUnavailable,
+    RateLimited,
+    DownloadFailed,
+    WriteFailed,
     InvalidMetadata,
     InsecureRedirect,
     InvalidDigest,
@@ -101,7 +110,10 @@ pub(crate) enum AppUpdateError {
 impl AppUpdateError {
     pub(crate) const fn user_message(self) -> &'static str {
         match self {
-            Self::NetworkUnavailable => "暂时无法检查更新，可前往 GitHub 查看。",
+            Self::NetworkUnavailable => "暂时无法连接更新服务，请检查网络或代理设置。",
+            Self::RateLimited => "GitHub API 触发限流，请稍后重试或前往 GitHub 查看。",
+            Self::DownloadFailed => "更新包下载中断，请点击重试或前往 GitHub 下载。",
+            Self::WriteFailed => "无法写入本地临时文件，请检查磁盘空间后重试。",
             Self::InvalidMetadata
             | Self::InsecureRedirect
             | Self::InvalidDigest
@@ -119,6 +131,9 @@ impl fmt::Display for AppUpdateError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::NetworkUnavailable => "the update service is unavailable",
+            Self::RateLimited => "GitHub API rate limit exceeded",
+            Self::DownloadFailed => "the update package download was interrupted",
+            Self::WriteFailed => "could not write the update package to temporary storage",
             Self::InvalidMetadata => "the update metadata is invalid",
             Self::InsecureRedirect => "the update request left HTTPS",
             Self::InvalidDigest => "the update checksum is invalid",
@@ -167,9 +182,59 @@ pub(crate) const fn supports_self_install() -> bool {
 }
 
 /// Checks GitHub Releases for a version newer than `current_version()`.
+///
+/// Primary source is the GitHub Releases API (which includes SHA-256 digests).
+/// When the API is rate-limited (HTTP 403/429 on shared proxy IPs) or briefly
+/// unreachable, falls back automatically to the rate-limit-free `appcast` feeds
+/// hosted on `raw.githubusercontent.com`.
 pub(crate) fn check_for_update() -> Result<Option<AvailableUpdate>, AppUpdateError> {
-    let release_bytes = download_bytes(RELEASES_API, MAX_RELEASE_METADATA_BYTES)?;
-    select_available_update(&release_bytes, current_version(), supports_self_install())
+    match download_bytes(
+        RELEASES_API,
+        MAX_RELEASE_METADATA_BYTES,
+        Some("application/vnd.github+json"),
+    ) {
+        Ok(release_bytes) => {
+            select_available_update(&release_bytes, current_version(), supports_self_install())
+        }
+        Err(api_error) => {
+            eprintln!(
+                "[update] primary GitHub API check failed ({api_error}); trying appcast feed fallback"
+            );
+            match check_for_update_via_appcasts(current_version(), supports_self_install()) {
+                Ok(update) => Ok(update),
+                Err(fallback_error) => {
+                    eprintln!("[update] appcast feed fallback also failed ({fallback_error})");
+                    Err(api_error)
+                }
+            }
+        }
+    }
+}
+
+fn check_for_update_via_appcasts(
+    installed_version: &str,
+    require_package: bool,
+) -> Result<Option<AvailableUpdate>, AppUpdateError> {
+    let mut feeds = Vec::new();
+    let mut last_error = AppUpdateError::NetworkUnavailable;
+    for url in APPCAST_FEED_URLS {
+        match download_bytes(url, MAX_RELEASE_METADATA_BYTES, Some("application/xml")) {
+            Ok(bytes) => {
+                if let Ok(xml) = String::from_utf8(bytes) {
+                    feeds.push(xml);
+                }
+            }
+            Err(error) => {
+                eprintln!("[update] appcast fetch failed for {url}: {error}");
+                last_error = error;
+            }
+        }
+    }
+    if feeds.is_empty() {
+        return Err(last_error);
+    }
+    let refs: Vec<&str> = feeds.iter().map(String::as_str).collect();
+    select_available_update_from_appcasts(&refs, installed_version, require_package)
 }
 
 fn select_available_update(
@@ -242,9 +307,121 @@ fn extract_macos_asset(assets: &[GithubAsset]) -> Option<ReleaseAsset> {
     Some(ReleaseAsset {
         name: asset.name.clone(),
         download_url: asset.browser_download_url.clone(),
-        sha256,
+        sha256: Some(sha256),
         size: asset.size,
     })
+}
+
+fn select_available_update_from_appcasts(
+    feeds: &[&str],
+    installed_version: &str,
+    require_package: bool,
+) -> Result<Option<AvailableUpdate>, AppUpdateError> {
+    let installed = Version::parse_installed(installed_version)?;
+    let mut best: Option<(Version, AvailableUpdate)> = None;
+    let mut saw_any_feed_structure = false;
+
+    for xml in feeds {
+        if xml.contains("<rss") || xml.contains("<channel") {
+            saw_any_feed_structure = true;
+        }
+        for candidate in parse_appcast_enclosures(xml) {
+            if candidate.version <= installed {
+                continue;
+            }
+            if require_package && candidate.asset.is_none() {
+                continue;
+            }
+            let update = AvailableUpdate {
+                version: candidate.version_text,
+                tag_name: candidate.tag_name,
+                release_url: candidate.release_url,
+                asset: candidate.asset,
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(best_version, _)| candidate.version > *best_version)
+            {
+                best = Some((candidate.version, update));
+            }
+        }
+    }
+
+    if let Some((_, update)) = best {
+        return Ok(Some(update));
+    }
+    if saw_any_feed_structure {
+        Ok(None)
+    } else {
+        Err(AppUpdateError::InvalidMetadata)
+    }
+}
+
+struct AppcastCandidate {
+    version: Version,
+    version_text: String,
+    tag_name: String,
+    release_url: String,
+    asset: Option<ReleaseAsset>,
+}
+
+fn parse_appcast_enclosures(xml: &str) -> Vec<AppcastCandidate> {
+    let mut results = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<enclosure") {
+        rest = &rest[start + "<enclosure".len()..];
+        let Some(end) = rest.find('>') else {
+            break;
+        };
+        let attrs = &rest[..end];
+        rest = &rest[end + 1..];
+
+        let Some(url) = extract_xml_attr(attrs, "url") else {
+            continue;
+        };
+        if !url.starts_with(ALLOWED_DOWNLOAD_PREFIX) {
+            continue;
+        }
+        let after_prefix = &url[ALLOWED_DOWNLOAD_PREFIX.len()..];
+        let mut segments = after_prefix.splitn(2, '/');
+        let (Some(tag_name), Some(asset_name)) = (segments.next(), segments.next()) else {
+            continue;
+        };
+        let Some((version, version_text)) = Version::parse_release_tag(tag_name) else {
+            continue;
+        };
+        let size = extract_xml_attr(attrs, "length")
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|len| *len > 0);
+        let asset = (asset_name == MACOS_ASSET_NAME && size.is_some()).then(|| ReleaseAsset {
+            name: asset_name.to_owned(),
+            download_url: url.to_owned(),
+            sha256: None,
+            size,
+        });
+        results.push(AppcastCandidate {
+            version,
+            version_text,
+            tag_name: tag_name.to_owned(),
+            release_url: format!("{REPOSITORY_URL}/releases/tag/{tag_name}"),
+            asset,
+        });
+    }
+    results
+}
+
+fn extract_xml_attr<'a>(tag_body: &'a str, name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let needle = format!("{name}={quote}");
+        if let Some(pos) = tag_body.find(&needle) {
+            let value_start = pos + needle.len();
+            let after = &tag_body[value_start..];
+            if let Some(end) = after.find(quote) {
+                return Some(&after[..end]);
+            }
+        }
+    }
+    None
 }
 
 impl Version {
@@ -309,13 +486,22 @@ fn parse_version_component(component: Option<&str>) -> Result<u64, AppUpdateErro
         .ok_or(AppUpdateError::InvalidMetadata)
 }
 
-fn download_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, AppUpdateError> {
-    let agent = https_agent();
-    let mut response = agent
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|error| map_request_error(&error))?;
+fn download_bytes(
+    url: &str,
+    max_bytes: u64,
+    accept: Option<&str>,
+) -> Result<Vec<u8>, AppUpdateError> {
+    let mut response = get_with_proxy_fallback(
+        url,
+        accept,
+        METADATA_TIMEOUT,
+        concat!(
+            "Manis-Pocket/",
+            env!("CARGO_PKG_VERSION"),
+            " App-Update-Check"
+        ),
+        AppUpdateError::NetworkUnavailable,
+    )?;
     require_https(&response)?;
     read_limited_body(&mut response, max_bytes)
 }
@@ -329,9 +515,12 @@ fn read_limited_body(
         .with_config()
         .limit(max_bytes + 1)
         .read_to_vec()
-        .map_err(|error| match error {
-            ureq::Error::BodyExceedsLimit(_) => AppUpdateError::MetadataTooLarge,
-            _ => AppUpdateError::NetworkUnavailable,
+        .map_err(|error| {
+            eprintln!("[update] failed to read metadata body: {error}");
+            match error {
+                ureq::Error::BodyExceedsLimit(_) => AppUpdateError::MetadataTooLarge,
+                _ => AppUpdateError::NetworkUnavailable,
+            }
         })
         .and_then(|bytes| enforce_body_limit(bytes, max_bytes))
 }
@@ -344,18 +533,167 @@ fn enforce_body_limit(bytes: Vec<u8>, max_bytes: u64) -> Result<Vec<u8>, AppUpda
     }
 }
 
-fn https_agent() -> Agent {
+fn build_https_agent(
+    timeout: Duration,
+    user_agent: &'static str,
+    proxy: Option<ureq::Proxy>,
+) -> Agent {
     Agent::config_builder()
         .https_only(true)
         .max_redirects(MAX_REDIRECTS)
-        .timeout_global(Some(METADATA_TIMEOUT))
-        .user_agent(concat!(
-            "Manis-Pocket/",
-            env!("CARGO_PKG_VERSION"),
-            " App-Update-Check"
-        ))
+        .timeout_global(Some(timeout))
+        .user_agent(user_agent)
+        .proxy(proxy)
         .build()
         .into()
+}
+
+fn get_with_proxy_fallback(
+    url: &str,
+    accept: Option<&str>,
+    timeout: Duration,
+    user_agent: &'static str,
+    fallback_error: AppUpdateError,
+) -> Result<ureq::http::Response<ureq::Body>, AppUpdateError> {
+    let resolved_proxy = resolve_proxy();
+    let had_proxy = resolved_proxy.is_some();
+    let primary = build_https_agent(timeout, user_agent, resolved_proxy);
+    let mut req = primary.get(url);
+    if let Some(header) = accept {
+        req = req.header("Accept", header);
+    }
+    match req.call() {
+        Ok(response) => Ok(response),
+        Err(error) => {
+            if had_proxy && is_proxy_retryable(&error) {
+                eprintln!(
+                    "[update] request via proxy failed ({error}); retrying directly without proxy"
+                );
+                let direct = build_https_agent(timeout, user_agent, None);
+                let mut direct_req = direct.get(url);
+                if let Some(header) = accept {
+                    direct_req = direct_req.header("Accept", header);
+                }
+                direct_req
+                    .call()
+                    .map_err(|direct_error| map_request_error(&direct_error, fallback_error))
+            } else {
+                Err(map_request_error(&error, fallback_error))
+            }
+        }
+    }
+}
+
+fn is_proxy_retryable(error: &ureq::Error) -> bool {
+    matches!(
+        error,
+        ureq::Error::ConnectProxyFailed(_)
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::HostNotFound
+            | ureq::Error::Timeout(_)
+            | ureq::Error::Io(_)
+    )
+}
+
+fn resolve_proxy() -> Option<ureq::Proxy> {
+    if let Some(env_proxy) = ureq::Proxy::try_from_env() {
+        return Some(env_proxy);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(url) = macos_system_proxy_url() {
+            match ureq::Proxy::new(&url) {
+                Ok(proxy) => return Some(proxy),
+                Err(error) => {
+                    eprintln!("[update] ignoring invalid macOS system proxy {url}: {error}");
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_system_proxy_url() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_scutil_proxy(&text)
+}
+
+/// Parses `scutil --proxy` output into a proxy URL (`http://...` or `socks5h://...`).
+///
+/// Compiled on all platforms so unit tests cover macOS proxy discovery on Linux/Windows CI too.
+#[allow(dead_code)]
+fn parse_scutil_proxy(output: &str) -> Option<String> {
+    let mut https_enabled = false;
+    let mut https_host = String::new();
+    let mut https_port: Option<u16> = None;
+
+    let mut http_enabled = false;
+    let mut http_host = String::new();
+    let mut http_port: Option<u16> = None;
+
+    let mut socks_enabled = false;
+    let mut socks_host = String::new();
+    let mut socks_port: Option<u16> = None;
+
+    for raw_line in output.lines() {
+        let Some((key, value)) = raw_line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "HTTPSEnable" => https_enabled = value == "1",
+            "HTTPSProxy" => https_host = value.to_owned(),
+            "HTTPSPort" => https_port = value.parse::<u16>().ok().filter(|p| *p > 0),
+            "HTTPEnable" => http_enabled = value == "1",
+            "HTTPProxy" => http_host = value.to_owned(),
+            "HTTPPort" => http_port = value.parse::<u16>().ok().filter(|p| *p > 0),
+            "SOCKSEnable" => socks_enabled = value == "1",
+            "SOCKSProxy" => socks_host = value.to_owned(),
+            "SOCKSPort" => socks_port = value.parse::<u16>().ok().filter(|p| *p > 0),
+            _ => {}
+        }
+    }
+
+    if https_enabled
+        && !https_host.is_empty()
+        && let Some(port) = https_port
+    {
+        return Some(format!("http://{}:{port}", format_proxy_host(&https_host)));
+    }
+    if http_enabled
+        && !http_host.is_empty()
+        && let Some(port) = http_port
+    {
+        return Some(format!("http://{}:{port}", format_proxy_host(&http_host)));
+    }
+    if socks_enabled
+        && !socks_host.is_empty()
+        && let Some(port) = socks_port
+    {
+        return Some(format!(
+            "socks5h://{}:{port}",
+            format_proxy_host(&socks_host)
+        ));
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn format_proxy_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
 }
 
 fn require_https(response: &ureq::http::Response<ureq::Body>) -> Result<(), AppUpdateError> {
@@ -366,10 +704,12 @@ fn require_https(response: &ureq::http::Response<ureq::Body>) -> Result<(), AppU
     }
 }
 
-fn map_request_error(error: &ureq::Error) -> AppUpdateError {
+fn map_request_error(error: &ureq::Error, default_error: AppUpdateError) -> AppUpdateError {
+    eprintln!("[update] HTTP request error: {error}");
     match error {
         ureq::Error::RequireHttpsOnly(_) => AppUpdateError::InsecureRedirect,
-        _ => AppUpdateError::NetworkUnavailable,
+        ureq::Error::StatusCode(403 | 429) => AppUpdateError::RateLimited,
+        _ => default_error,
     }
 }
 
@@ -400,10 +740,21 @@ fn verify_digest(bytes: &[u8], expected: &str) -> Result<(), AppUpdateError> {
     }
 }
 
-/// Downloads the package for this release, reporting streaming progress and verifying its SHA-256 digest.
+fn verify_downloaded_package(bytes: &[u8], asset: &ReleaseAsset) -> Result<(), AppUpdateError> {
+    if let Some(expected_sha) = asset.sha256.as_deref() {
+        return verify_digest(bytes, expected_sha);
+    }
+    // Fallback feed downloads (when GitHub API is rate-limited) carry exact byte length.
+    match asset.size {
+        Some(expected_len) if expected_len > 0 && bytes.len() as u64 == expected_len => Ok(()),
+        _ => Err(AppUpdateError::DigestMismatch),
+    }
+}
+
+/// Downloads the package for this release, reporting streaming progress and verifying integrity.
 pub(crate) fn download_package_with_progress(
     update: &AvailableUpdate,
-    on_progress: impl FnMut(DownloadProgress),
+    mut on_progress: impl FnMut(DownloadProgress),
 ) -> Result<PathBuf, AppUpdateError> {
     if !supports_self_install() {
         return Err(AppUpdateError::UnsupportedPlatform);
@@ -415,37 +766,48 @@ pub(crate) fn download_package_with_progress(
     if !asset.download_url.starts_with("https://") {
         return Err(AppUpdateError::InsecureRedirect);
     }
-    let bytes = download_package_bytes(&asset.download_url, asset.size, on_progress)?;
-    verify_digest(&bytes, &asset.sha256)?;
+    let bytes = match download_package_bytes(&asset.download_url, asset.size, &mut on_progress) {
+        Ok(bytes) => bytes,
+        Err(AppUpdateError::DownloadFailed) => {
+            eprintln!("[update] package download interrupted; retrying once");
+            download_package_bytes(&asset.download_url, asset.size, &mut on_progress)?
+        }
+        Err(other) => return Err(other),
+    };
+    verify_downloaded_package(&bytes, asset)?;
 
     let directory =
         std::env::temp_dir().join(format!("manis-pocket-app-update-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).map_err(|_error| AppUpdateError::NetworkUnavailable)?;
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        eprintln!(
+            "[update] failed to create temp dir {}: {error}",
+            directory.display()
+        );
+        AppUpdateError::WriteFailed
+    })?;
     let package = directory.join(&asset.name);
-    std::fs::write(&package, bytes).map_err(|_error| AppUpdateError::NetworkUnavailable)?;
+    std::fs::write(&package, bytes).map_err(|error| {
+        eprintln!(
+            "[update] failed to write package {}: {error}",
+            package.display()
+        );
+        AppUpdateError::WriteFailed
+    })?;
     Ok(package)
 }
 
 fn download_package_bytes(
     url: &str,
     fallback_total_bytes: Option<u64>,
-    on_progress: impl FnMut(DownloadProgress),
+    on_progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<Vec<u8>, AppUpdateError> {
-    let agent: Agent = Agent::config_builder()
-        .https_only(true)
-        .max_redirects(MAX_REDIRECTS)
-        .timeout_global(Some(PACKAGE_TIMEOUT))
-        .user_agent(concat!(
-            "Manis-Pocket/",
-            env!("CARGO_PKG_VERSION"),
-            " App-Update"
-        ))
-        .build()
-        .into();
-    let mut response = agent
-        .get(url)
-        .call()
-        .map_err(|error| map_request_error(&error))?;
+    let mut response = get_with_proxy_fallback(
+        url,
+        None,
+        PACKAGE_TIMEOUT,
+        concat!("Manis-Pocket/", env!("CARGO_PKG_VERSION"), " App-Update"),
+        AppUpdateError::DownloadFailed,
+    )?;
     require_https(&response)?;
     let header_total_bytes = response
         .headers()
@@ -456,7 +818,9 @@ fn download_package_bytes(
     let total_bytes =
         header_total_bytes.or_else(|| fallback_total_bytes.filter(|total| *total > 0));
     let mut reader = response.body_mut().as_reader();
-    read_package_stream(&mut reader, total_bytes, MAX_PACKAGE_BYTES, on_progress)
+    read_package_stream(&mut reader, total_bytes, MAX_PACKAGE_BYTES, |progress| {
+        on_progress(progress);
+    })
 }
 
 fn read_package_stream(
@@ -486,9 +850,13 @@ fn read_package_stream(
     });
 
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|_error| AppUpdateError::NetworkUnavailable)?;
+        let read = reader.read(&mut buffer).map_err(|error| {
+            eprintln!(
+                "[update] stream read error after {} bytes: {error}",
+                bytes.len()
+            );
+            AppUpdateError::DownloadFailed
+        })?;
         if read == 0 {
             break;
         }
@@ -1021,5 +1389,132 @@ mod tests {
         assert!(bundle.join("Contents/MacOS/manis-pocket").is_file());
 
         let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn parses_macos_scutil_system_proxy() {
+        let https_proxy = r#"
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7891
+  SOCKSProxy : 127.0.0.1
+}
+"#;
+        assert_eq!(
+            parse_scutil_proxy(https_proxy).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        let socks_only = r#"
+<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : ::1
+}
+"#;
+        assert_eq!(
+            parse_scutil_proxy(socks_only).as_deref(),
+            Some("socks5h://[::1]:1080")
+        );
+
+        let disabled = r#"
+<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  ProxyAutoConfigEnable : 0
+  SOCKSEnable : 0
+}
+"#;
+        assert_eq!(parse_scutil_proxy(disabled), None);
+    }
+
+    #[test]
+    fn selects_update_from_rate_limit_free_appcast_feeds() {
+        let beta_feed = r#"<?xml version='1.0' encoding='utf-8'?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>Manis Pocket Beta</title>
+    <item>
+      <title>Manis Pocket Beta 2.7.149</title>
+      <enclosure url="https://github.com/kaigedong/Manis-Pocket/releases/download/build-2.7.149/ManisPocket.app.zip" sparkle:version="149" sparkle:shortVersionString="2.7.149" length="14611858" type="application/octet-stream" />
+    </item>
+  </channel>
+</rss>"#;
+        let untrusted_feed = r#"<?xml version='1.0' encoding='utf-8'?>
+<rss version="2.0"><channel><item>
+  <enclosure url="https://evil.example.com/releases/download/v9.9.9/ManisPocket.app.zip" length="123" />
+</item></channel></rss>"#;
+
+        let update =
+            select_available_update_from_appcasts(&[beta_feed, untrusted_feed], "2.7.145", true)
+                .expect("appcast parses")
+                .expect("newer release selected");
+        assert_eq!(update.version, "2.7.149");
+        assert_eq!(update.tag_name, "build-2.7.149");
+        let asset = update.asset.expect("macos asset present");
+        assert_eq!(asset.size, Some(14_611_858));
+        assert!(asset.sha256.is_none());
+
+        assert_eq!(
+            select_available_update_from_appcasts(&[beta_feed], "2.7.149", true),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn verifies_package_by_sha256_or_fallback_length() {
+        let payload = b"hello manis pocket";
+        let sha_asset = ReleaseAsset {
+            name: MACOS_ASSET_NAME.to_owned(),
+            download_url: "https://github.com/kaigedong/Manis-Pocket/releases/download/build-2.7.149/ManisPocket.app.zip".to_owned(),
+            sha256: Some(hex::encode(Sha256::digest(payload))),
+            size: Some(payload.len() as u64),
+        };
+        assert_eq!(verify_downloaded_package(payload, &sha_asset), Ok(()));
+
+        let length_asset = ReleaseAsset {
+            name: MACOS_ASSET_NAME.to_owned(),
+            download_url: sha_asset.download_url.clone(),
+            sha256: None,
+            size: Some(payload.len() as u64),
+        };
+        assert_eq!(verify_downloaded_package(payload, &length_asset), Ok(()));
+        assert_eq!(
+            verify_downloaded_package(b"truncated", &length_asset),
+            Err(AppUpdateError::DigestMismatch)
+        );
+    }
+
+    #[test]
+    fn maps_rate_limit_and_https_errors_distinctly() {
+        assert_eq!(
+            map_request_error(
+                &ureq::Error::StatusCode(403),
+                AppUpdateError::NetworkUnavailable
+            ),
+            AppUpdateError::RateLimited
+        );
+        assert_eq!(
+            map_request_error(
+                &ureq::Error::StatusCode(429),
+                AppUpdateError::NetworkUnavailable
+            ),
+            AppUpdateError::RateLimited
+        );
+        assert_eq!(
+            map_request_error(
+                &ureq::Error::StatusCode(502),
+                AppUpdateError::DownloadFailed
+            ),
+            AppUpdateError::DownloadFailed
+        );
     }
 }

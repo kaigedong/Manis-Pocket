@@ -84,6 +84,10 @@ pub(crate) enum AppUpdateState {
         update: AvailableUpdate,
         progress: DownloadProgress,
     },
+    DownloadFailed {
+        update: AvailableUpdate,
+        error: AppUpdateError,
+    },
     Ready {
         update: AvailableUpdate,
         package: PathBuf,
@@ -130,9 +134,9 @@ impl UpdateStore {
     /// Version badge shown in Settings navigation when an update is actionable.
     pub(crate) fn badge_version(&self) -> Option<&str> {
         match &self.state {
-            AppUpdateState::Available(update) | AppUpdateState::Ready { update, .. } => {
-                Some(update.version.as_str())
-            }
+            AppUpdateState::Available(update)
+            | AppUpdateState::DownloadFailed { update, .. }
+            | AppUpdateState::Ready { update, .. } => Some(update.version.as_str()),
             AppUpdateState::Idle
             | AppUpdateState::Checking
             | AppUpdateState::Downloading { .. }
@@ -146,9 +150,9 @@ impl UpdateStore {
     #[cfg(test)]
     pub(crate) fn has_visible_header_pill(&self) -> bool {
         match &self.state {
-            AppUpdateState::Available(update) | AppUpdateState::Ready { update, .. } => {
-                !self.is_banner_dismissed(&update.version)
-            }
+            AppUpdateState::Available(update)
+            | AppUpdateState::DownloadFailed { update, .. }
+            | AppUpdateState::Ready { update, .. } => !self.is_banner_dismissed(&update.version),
             AppUpdateState::Downloading { .. } => true,
             AppUpdateState::Idle
             | AppUpdateState::Checking
@@ -201,9 +205,9 @@ impl UpdateStore {
 
     pub(crate) fn dismiss_banner(&mut self, cx: &mut Context<Self>) {
         let version = match &self.state {
-            AppUpdateState::Available(update) | AppUpdateState::Ready { update, .. } => {
-                Some(update.version.clone())
-            }
+            AppUpdateState::Available(update)
+            | AppUpdateState::DownloadFailed { update, .. }
+            | AppUpdateState::Ready { update, .. } => Some(update.version.clone()),
             AppUpdateState::Idle
             | AppUpdateState::Checking
             | AppUpdateState::Downloading { .. }
@@ -218,8 +222,11 @@ impl UpdateStore {
     }
 
     pub(crate) fn start_download(&mut self, cx: &mut Context<Self>) {
-        let AppUpdateState::Available(update) = self.state.clone() else {
-            return;
+        let update = match self.state.clone() {
+            AppUpdateState::Available(update) | AppUpdateState::DownloadFailed { update, .. } => {
+                update
+            }
+            _ => return,
         };
         if !app_update::supports_self_install() {
             open_url(&update.release_url);
@@ -314,7 +321,9 @@ impl UpdateStore {
                 eprintln!("[update] check failed: {error}");
                 // Keep a previously discovered release visible across transient errors.
                 match previous {
-                    AppUpdateState::Available(_) | AppUpdateState::Ready { .. } => previous,
+                    AppUpdateState::Available(_)
+                    | AppUpdateState::DownloadFailed { .. }
+                    | AppUpdateState::Ready { .. } => previous,
                     AppUpdateState::Idle
                     | AppUpdateState::Checking
                     | AppUpdateState::Current
@@ -338,7 +347,7 @@ impl UpdateStore {
             }
             Err(error) => {
                 eprintln!("[update] download failed: {error}");
-                AppUpdateState::Failed(error)
+                AppUpdateState::DownloadFailed { update, error }
             }
         };
     }
@@ -355,6 +364,9 @@ impl UpdateStore {
                 }
             }
             AppUpdateState::Downloading { progress, .. } => progress.label(),
+            AppUpdateState::DownloadFailed { update, error } => {
+                format!("{} 下载失败：{}", update.version, error.user_message())
+            }
             AppUpdateState::Ready { update, .. } => {
                 format!("新版本 {} 已下载，安装后重启即可生效", update.version)
             }
@@ -368,10 +380,19 @@ impl UpdateStore {
 /// Opens a URL in the system's default browser.
 pub(crate) fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
-    let opener = "open";
-    #[cfg(not(target_os = "macos"))]
-    let opener = "xdg-open";
-    if let Err(error) = std::process::Command::new(opener).arg(url).spawn() {
+    let result = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let result = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let result = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let result: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported platform",
+    ));
+    if let Err(error) = result {
         eprintln!("could not open {url}: {error}");
     }
 }
@@ -389,7 +410,9 @@ fn app_icon_image() -> Option<Arc<RenderImage>> {
 pub(crate) fn header_update_pill(store: &Entity<UpdateStore>, cx: &App) -> Option<AnyElement> {
     let updater = store.read(cx);
     match updater.state() {
-        AppUpdateState::Available(update) if !updater.is_banner_dismissed(&update.version) => {
+        AppUpdateState::Available(update) | AppUpdateState::DownloadFailed { update, .. }
+            if !updater.is_banner_dismissed(&update.version) =>
+        {
             let self_install = app_update::supports_self_install();
             let tooltip = if self_install {
                 format!("点击下载并更新到 {}", update.version)
@@ -422,6 +445,7 @@ pub(crate) fn header_update_pill(store: &Entity<UpdateStore>, cx: &App) -> Optio
         AppUpdateState::Idle
         | AppUpdateState::Checking
         | AppUpdateState::Available(_)
+        | AppUpdateState::DownloadFailed { .. }
         | AppUpdateState::Ready { .. }
         | AppUpdateState::Current
         | AppUpdateState::Failed(_)
@@ -558,7 +582,9 @@ fn status_color(state: &AppUpdateState) -> gpui::Hsla {
             rgb(ACCENT_BLUE).into()
         }
         AppUpdateState::Ready { .. } | AppUpdateState::Current => rgb(STATUS_SUCCESS).into(),
-        AppUpdateState::Failed(_) | AppUpdateState::InstallFailed(_) => rgb(STATUS_ERROR).into(),
+        AppUpdateState::DownloadFailed { .. }
+        | AppUpdateState::Failed(_)
+        | AppUpdateState::InstallFailed(_) => rgb(STATUS_ERROR).into(),
         AppUpdateState::Idle | AppUpdateState::Checking => gpui::black().opacity(0.45),
     }
 }
@@ -713,10 +739,69 @@ fn render_install_action(
                 })
                 .into_any_element(),
         ),
+        AppUpdateState::DownloadFailed { update, .. } => {
+            let self_install = app_update::supports_self_install();
+            let release_url = update.release_url.clone();
+            Some(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-retry-download")))
+                    .cursor_pointer()
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .rounded(px(7.0))
+                    .bg(rgb(ACCENT_BLUE))
+                    .hover(|style| style.bg(rgb(ACCENT_BLUE_HOVER)))
+                    .active(|style| style.bg(rgb(ACCENT_BLUE_ACTIVE)))
+                    .text_color(gpui::white())
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .whitespace_nowrap()
+                    .child(Icon::new(LucideIcon::RefreshCw).size(px(12.0)))
+                    .child(if self_install {
+                        "重试下载"
+                    } else {
+                        "前往 GitHub"
+                    })
+                    .on_click(move |_, _, cx| {
+                        if self_install {
+                            store.update(cx, |updater, cx| updater.start_download(cx));
+                        } else {
+                            open_url(&release_url);
+                        }
+                    })
+                    .into_any_element(),
+            )
+        }
+        AppUpdateState::Failed(_) => Some(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-retry-check")))
+                .cursor_pointer()
+                .h(px(28.0))
+                .px(px(12.0))
+                .rounded(px(7.0))
+                .bg(gpui::black().opacity(0.06))
+                .hover(|style| style.bg(gpui::black().opacity(0.10)))
+                .active(|style| style.bg(gpui::black().opacity(0.14)))
+                .text_color(gpui::black().opacity(0.8))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .whitespace_nowrap()
+                .child(Icon::new(LucideIcon::RefreshCw).size(px(12.0)))
+                .child("重试")
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |updater, cx| updater.check_for_update(cx));
+                })
+                .into_any_element(),
+        ),
         AppUpdateState::Idle
         | AppUpdateState::Checking
         | AppUpdateState::Current
-        | AppUpdateState::Failed(_)
         | AppUpdateState::InstallFailed(_) => None,
     }
 }
@@ -967,5 +1052,22 @@ mod tests {
         assert!(!store.has_visible_header_pill());
         assert_eq!(store.badge_version(), Some("2.7.150"));
         assert_eq!(store.state, AppUpdateState::Available(update));
+    }
+
+    #[test]
+    fn download_failure_preserves_update_for_retry() {
+        let mut store = UpdateStore::new();
+        let update = sample_update("2.7.150");
+        store.finish_download(update.clone(), Err(AppUpdateError::DownloadFailed));
+        assert_eq!(
+            store.state,
+            AppUpdateState::DownloadFailed {
+                update: update.clone(),
+                error: AppUpdateError::DownloadFailed,
+            }
+        );
+        assert_eq!(store.badge_version(), Some("2.7.150"));
+        assert!(store.status_text().contains("2.7.150"));
+        assert!(store.status_text().contains("下载中断"));
     }
 }

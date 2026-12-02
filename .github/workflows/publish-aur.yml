@@ -44,6 +44,7 @@ jobs:
       pkgver: ${{ steps.release.outputs.pkgver }}
       sha256: ${{ steps.release.outputs.sha256 }}
       release_tag: ${{ steps.release.outputs.release_tag }}
+      packaged_sha: ${{ steps.release.outputs.packaged_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,12 +71,39 @@ jobs:
             echo 'Arch CI run is not a successful release build for this commit' >&2
             exit 1
           fi
-          if [[ "$(git rev-parse HEAD)" != "$ARCH_SHA" ]]; then
+
+          gh run download "$ARCH_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name manis-pocket-arch-x86_64 \
+            --dir dist
+
+          # GitHub sets a workflow_run's own head_sha to the default branch tip
+          # when it starts, which can move ahead of the commit that Arch Linux
+          # package actually checked out and built during rapid consecutive pushes.
+          # Prefer the exact commit recorded inside the verified Arch CI artifact.
+          PACKAGED_SHA="$ARCH_SHA"
+          ARTIFACT_PKGVER=""
+          if [[ -f dist/build-metadata.env ]]; then
+            PACKAGED_SHA="$(sed -n 's/^PACKAGED_SHA=//p' dist/build-metadata.env | head -n 1)"
+            ARTIFACT_PKGVER="$(sed -n 's/^PKGVER=//p' dist/build-metadata.env | head -n 1)"
+          fi
+          if [[ ! "$PACKAGED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid packaged commit SHA '$PACKAGED_SHA'" >&2
+            exit 1
+          fi
+          git fetch --tags --force --quiet origin '+refs/tags/*:refs/tags/*'
+          git fetch --quiet origin "$PACKAGED_SHA" || true
+          git checkout --quiet --detach "$PACKAGED_SHA"
+          if [[ "$(git rev-parse HEAD)" != "$PACKAGED_SHA" ]]; then
             echo 'checkout does not match the packaged Arch CI commit' >&2
             exit 1
           fi
 
           pkgver="$(bash packaging/package-version.sh)"
+          if [[ -n "$ARTIFACT_PKGVER" && "$pkgver" != "$ARTIFACT_PKGVER" ]]; then
+            echo "artifact pkgver '$ARTIFACT_PKGVER' does not match commit pkgver '$pkgver'" >&2
+            exit 1
+          fi
           # The Linux package carries the same product version as the
           # macOS/Android artifacts of this commit, so require the matching
           # Build and Release tag to exist on the packaged commit. Without it
@@ -84,23 +112,18 @@ jobs:
             echo "package version '$pkgver' is not a product release version" >&2
             exit 1
           fi
-          git fetch --tags --force --quiet origin '+refs/tags/*:refs/tags/*'
           release_version_tag=""
           for candidate in "build-$pkgver" "v$pkgver"; do
-            if [[ "$(git rev-parse --verify --quiet "refs/tags/$candidate^{commit}" || true)" == "$ARCH_SHA" ]]; then
+            if [[ "$(git rev-parse --verify --quiet "refs/tags/$candidate^{commit}" || true)" == "$PACKAGED_SHA" ]]; then
               release_version_tag="$candidate"
               break
             fi
           done
           if [[ -z "$release_version_tag" ]]; then
-            echo "no release tag for version $pkgver on $ARCH_SHA" >&2
+            echo "no release tag for version $pkgver on $PACKAGED_SHA" >&2
             exit 1
           fi
           asset_name="manis-pocket-${pkgver}-1-x86_64.pkg.tar.zst"
-          gh run download "$ARCH_RUN_ID" \
-            --repo "$GITHUB_REPOSITORY" \
-            --name manis-pocket-arch-x86_64 \
-            --dir dist
           test -f "dist/$asset_name"
           (cd dist && sha256sum --check "$asset_name.sha256")
           digest="$(sha256sum "dist/$asset_name" | cut -d ' ' -f1)"
@@ -141,6 +164,7 @@ jobs:
           echo "pkgver=$pkgver" >> "$GITHUB_OUTPUT"
           echo "sha256=$digest" >> "$GITHUB_OUTPUT"
           echo "release_tag=$release_version_tag" >> "$GITHUB_OUTPUT"
+          echo "packaged_sha=$PACKAGED_SHA" >> "$GITHUB_OUTPUT"
 
   aur:
     name: Publish manis-pocket-bin
@@ -152,7 +176,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.release.outputs.packaged_sha }}
 
       - name: Configure AUR SSH identity
         env:

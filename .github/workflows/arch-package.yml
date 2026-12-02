@@ -40,6 +40,29 @@ jobs:
       - name: Trust the workspace for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
+      - name: Resolve Arch Rust toolchain version
+        id: rustc
+        run: |
+          ver="$(rustc --version | awk '{print $2}')"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Arch rustc version: $ver"
+
+      # Cache Cargo registry and release dependency artifacts across Arch builds
+      # so incremental releases take ~2-3 minutes instead of ~18 minutes.
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            .arch-cargo-home/registry/index
+            .arch-cargo-home/registry/cache
+            .arch-cargo-home/git/db
+            .arch-cargo-target/release/deps
+            .arch-cargo-target/release/build
+            .arch-cargo-target/release/.fingerprint
+          key: arch-cargo-v1-${{ steps.rustc.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            arch-cargo-v1-${{ steps.rustc.outputs.version }}-
+
       # A released commit already carries its product version tag, so the number
       # is resolved up front and the package is built once under it.
       - name: Resolve the shared release version
@@ -55,19 +78,23 @@ jobs:
       - name: Prepare unprivileged builder
         run: |
           useradd --create-home --shell /bin/bash builder
+          mkdir -p "$GITHUB_WORKSPACE/.arch-cargo-home" "$GITHUB_WORKSPACE/.arch-cargo-target"
           chown -R builder:builder "$GITHUB_WORKSPACE"
 
       - name: Build package as an unprivileged user
         run: |
           runuser -u builder -- bash -c '
-            cd "$1"
-            cd packaging/archlinux
+            set -euo pipefail
+            export CARGO_HOME="$1/.arch-cargo-home"
+            export CARGO_TARGET_DIR="$1/.arch-cargo-target"
+            cd "$1/packaging/archlinux"
             makepkg --noconfirm --cleanbuild
           ' _ "$GITHUB_WORKSPACE"
 
       - name: Inspect package
         run: |
           pkgver="$(bash packaging/package-version.sh)"
+          packaged_sha="$(git rev-parse HEAD)"
           package_path="$(find packaging/archlinux -maxdepth 1 -name 'manis-pocket-[0-9]*.pkg.tar.zst' -print -quit)"
           test -n "$package_path"
           case "$(basename "$package_path")" in
@@ -82,8 +109,17 @@ jobs:
           namcap "$package_path"
           mkdir -p dist
           cp "$package_path" dist/
+          printf 'PACKAGED_SHA=%s\nPKGVER=%s\n' "$packaged_sha" "$pkgver" > dist/build-metadata.env
           cd dist
           sha256sum "$(basename "$package_path")" > "$(basename "$package_path").sha256"
+
+      - name: Prune final crate artifacts before cache save
+        run: |
+          rm -rf \
+            .arch-cargo-target/release/manis-pocket* \
+            .arch-cargo-target/release/deps/manis_pocket* \
+            .arch-cargo-target/release/deps/libmanis_pocket* \
+            .arch-cargo-target/release/incremental || true
 
       - uses: actions/upload-artifact@v4
         with:
@@ -91,4 +127,5 @@ jobs:
           path: |
             dist/manis-pocket-*.pkg.tar.zst
             dist/manis-pocket-*.pkg.tar.zst.sha256
+            dist/build-metadata.env
           if-no-files-found: error

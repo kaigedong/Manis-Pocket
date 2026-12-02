@@ -18,16 +18,19 @@ sha256sums=()
 
 build() {
   cd "$startdir/../.."
-  MANIS_POCKET_VERSION="$pkgver" CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked -p manis-pocket-app
+  local target_dir="${CARGO_TARGET_DIR:-$srcdir/target}"
+  MANIS_POCKET_VERSION="$pkgver" CARGO_TARGET_DIR="$target_dir" cargo build --release --locked -p manis-pocket-app
 }
 
 check() {
   cd "$startdir/../.."
-  CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked -p manis-pocket-sync --lib register::tests
+  local target_dir="${CARGO_TARGET_DIR:-$srcdir/target}"
+  CARGO_TARGET_DIR="$target_dir" cargo test --release --locked -p manis-pocket-sync --lib register::tests
 }
 
 package() {
-  install -Dm755 "$srcdir/target/release/manis-pocket" \
+  local target_dir="${CARGO_TARGET_DIR:-$srcdir/target}"
+  install -Dm755 "$target_dir/release/manis-pocket" \
     "$pkgdir/usr/bin/manis-pocket"
   install -Dm644 "$startdir/io.github.kaigedong.ManisPocket.desktop" \
     "$pkgdir/usr/share/applications/io.github.kaigedong.ManisPocket.desktop"

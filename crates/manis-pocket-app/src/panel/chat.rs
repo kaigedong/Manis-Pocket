@@ -1,8 +1,13 @@
-//! Multi-device chat & chunked file-copy tab (`对话`).
+//! WeChat-style multi-device hub (`对话`).
 //!
-//! Renders direct 1:1 threads, multi-device groups (`+ 拉群`), inline image
-//! previews, and P2P file-copy cards with live transfer progress and local
-//! open/reveal actions.
+//! Two-level navigation:
+//! 1. **Contact / Conversation List**: Every paired device (as a friend) plus
+//!    group chats, with online dot, last message preview, timestamp, unread
+//!    badge, active KVM / file-share badges, and `+ 拉群`.
+//! 2. **Friend / Group Chat Room**: Back button, scrollable message timeline
+//!    (text, inline images, file copies, WebDAV share cards), and a WeChat-style
+//!    `+` action drawer uniting **发图片**, **发文件**, **文件共享**, **屏幕共享**,
+//!    and **键鼠控制** right inside each friend's conversation.
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +20,7 @@ use manis_pocket_core::chat::{
     TrustTier, format_byte_size,
 };
 
+use crate::collab::{self, KvmEdge, KvmRuntimeStatus};
 use crate::gpui::{
     self, AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, div, img, px,
@@ -24,29 +30,184 @@ use crate::panel::tabs::{
     ACCENT_BLUE, DeviceSnapshot, HEADER_STRIP_BG, INK_MUTED, INK_PRIMARY, INK_SUBTLE, ONLINE_GREEN,
     PanelTab,
 };
+use crate::peers::PairedPeer;
+use crate::settings::Settings;
 use crate::{h_flex, v_flex};
 
 const WARN_AMBER: u32 = 0xD97706;
+const UNREAD_RED: u32 = 0xFF3B30;
+
+/// Expandable tray below the WeChat composer inside an active chat room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ChatComposerPanel {
+    #[default]
+    None,
+    /// WeChat-style `+` grid: 发图片 / 发文件 / 文件共享 / 屏幕共享 / 键鼠控制.
+    MoreGrid,
+    /// Inline HTTP/WebDAV file-share creator + active shares manager for this chat.
+    FileShare,
+    /// Inline built-in P2P KVM control panel for this `SelfDevice` friend.
+    KvmControl,
+}
 
 /// View model passed into [`render_chat_tab`] from `HistoryPanel`.
 pub(crate) struct ChatViewProps<'a> {
     pub(crate) snapshot: &'a DeviceSnapshot,
+    pub(crate) settings: &'a Settings,
     pub(crate) conversations: &'a [Conversation],
     pub(crate) active_conversation_id: Option<&'a str>,
     pub(crate) messages: &'a [ChatMessage],
     pub(crate) file_shares: &'a [FileShare],
+    pub(crate) share_port: Option<u16>,
+    pub(crate) kvm_status: &'a KvmRuntimeStatus,
     pub(crate) creating_group: bool,
     pub(crate) group_draft_members: &'a [String],
-    pub(crate) share_drawer_open: bool,
+    pub(crate) chat_panel: ChatComposerPanel,
     pub(crate) share_draft_mode: ShareAccessMode,
     pub(crate) chat_input: &'a Entity<InputState>,
     pub(crate) group_name_input: &'a Entity<InputState>,
+    pub(crate) chat_list_scroll_handle: &'a ScrollHandle,
     pub(crate) scroll_handle: &'a ScrollHandle,
     pub(crate) status_hint: Option<&'a str>,
 }
 
-/// Renders the full `对话` tab: conversation strip, optional group-creation bar,
-/// scrollable message timeline, and bottom composer.
+/// One row in the outer WeChat-style friend/device & group list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ContactRow {
+    key: String,
+    title: String,
+    kind: ConversationKind,
+    peer_id: Option<String>,
+    conversation_id: Option<String>,
+    trust_tier: Option<TrustTier>,
+    is_online: bool,
+    unread_count: i64,
+    preview: String,
+    updated_at: i64,
+    active_shares: usize,
+    kvm_edge: Option<KvmEdge>,
+    member_count: usize,
+}
+
+/// Synthesizes a WeChat-style sorted contact list combining every paired device
+/// (even before the first message is sent) and every multi-device group chat.
+fn build_contact_rows(
+    snapshot: &DeviceSnapshot,
+    conversations: &[Conversation],
+    file_shares: &[FileShare],
+    settings: &Settings,
+    kvm_status: &KvmRuntimeStatus,
+) -> Vec<ContactRow> {
+    let kvm_edges = collab::load_kvm_edges(settings);
+    let mut rows = Vec::new();
+
+    // 1. Every paired device appears as a friend in the outer list.
+    for peer in &snapshot.paired {
+        let dm = conversations.iter().find(|c| {
+            c.kind == ConversationKind::Direct
+                && c.member_peer_ids.iter().any(|m| m == &peer.peer_id)
+        });
+        let conv_id = dm.map(|c| c.id.clone());
+        let active_shares = conv_id
+            .as_deref()
+            .map(|cid| {
+                file_shares
+                    .iter()
+                    .filter(|s| s.conversation_id == cid && s.is_active())
+                    .count()
+            })
+            .unwrap_or(0);
+        let kvm_edge = if peer.trust_tier == TrustTier::SelfDevice && kvm_status.running {
+            kvm_edges
+                .get(&peer.peer_id)
+                .copied()
+                .filter(|&e| e != KvmEdge::Disabled)
+        } else {
+            None
+        };
+        let preview = dm
+            .map(|c| c.last_message_preview.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if peer.is_online {
+                    if peer.trust_tier == TrustTier::SelfDevice {
+                        "在线 · 点击发消息、文件共享、控屏或键鼠协同".to_string()
+                    } else {
+                        "好友在线 · 点击发消息、传图片或文件共享".to_string()
+                    }
+                } else {
+                    "离线 · 点击进入会话或重新连接".to_string()
+                }
+            });
+
+        rows.push(ContactRow {
+            key: format!("peer-{}", peer.peer_id),
+            title: peer.label(),
+            kind: ConversationKind::Direct,
+            peer_id: Some(peer.peer_id.clone()),
+            conversation_id: conv_id,
+            trust_tier: Some(peer.trust_tier),
+            is_online: peer.is_online,
+            unread_count: dm.map(|c| c.unread_count.max(0)).unwrap_or(0),
+            preview,
+            updated_at: dm.map(|c| c.updated_at).unwrap_or(0),
+            active_shares,
+            kvm_edge,
+            member_count: 2,
+        });
+    }
+
+    // 2. Group conversations (plus any orphaned DM history whose peer was later unpaired).
+    for conv in conversations {
+        if conv.kind == ConversationKind::Direct {
+            let already_listed = conv
+                .member_peer_ids
+                .iter()
+                .any(|mid| snapshot.paired.iter().any(|paired| &paired.peer_id == mid));
+            if already_listed {
+                continue;
+            }
+        }
+        let active_shares = file_shares
+            .iter()
+            .filter(|s| s.conversation_id == conv.id && s.is_active())
+            .count();
+        let is_online = is_conversation_online(conv, snapshot);
+        let preview = if !conv.last_message_preview.trim().is_empty() {
+            conv.last_message_preview.trim().to_string()
+        } else {
+            format!("群聊 · {} 台设备", conv.member_peer_ids.len() + 1)
+        };
+        rows.push(ContactRow {
+            key: format!("conv-{}", conv.id),
+            title: conv.title.clone(),
+            kind: conv.kind,
+            peer_id: None,
+            conversation_id: Some(conv.id.clone()),
+            trust_tier: None,
+            is_online,
+            unread_count: conv.unread_count.max(0),
+            preview,
+            updated_at: conv.updated_at,
+            active_shares,
+            kvm_edge: None,
+            member_count: conv.member_peer_ids.len() + 1,
+        });
+    }
+
+    rows.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.is_online.cmp(&a.is_online))
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+
+    rows
+}
+
+/// Renders the full WeChat-style `对话` tab:
+/// - When no conversation is open: outer friend/device & group list.
+/// - When a friend/group is clicked: drill-down chat room with `+` action grid.
 pub(crate) fn render_chat_tab(
     props: ChatViewProps<'_>,
     cx: &mut gpui::Context<HistoryPanel>,
@@ -55,150 +216,59 @@ pub(crate) fn render_chat_tab(
         .active_conversation_id
         .and_then(|id| props.conversations.iter().find(|c| c.id == id));
 
-    let mut root = v_flex().size_full().bg(gpui::white()).overflow_hidden();
-
-    // 1. Top conversation strip + `+ 拉群` toggle.
-    root = root.child(render_conversation_strip(&props, cx));
-
-    // 2. Inline group-creation sheet when active.
-    if props.creating_group {
-        root = root.child(render_group_creator(&props, cx));
-    }
-
-    // 3. Active thread or empty-state quick start.
     match active_conv {
-        Some(conv) => {
-            root = root
-                .child(render_conversation_banner(conv, props.snapshot))
-                .child(render_message_list(
-                    conv,
-                    props.messages,
-                    props.file_shares,
-                    props.scroll_handle,
-                    cx,
-                ))
-                .child(render_composer(
-                    conv,
-                    props.chat_input,
-                    props.share_drawer_open,
-                    props.share_draft_mode,
-                    props.status_hint,
-                    cx,
-                ));
-        }
-        None => {
-            root = root.child(render_empty_chat_state(props.snapshot, cx));
-        }
+        Some(conv) => render_chat_room(conv, &props, cx),
+        None => render_contact_list_view(&props, cx),
     }
-
-    root.into_any_element()
 }
 
-fn render_conversation_strip(
+fn render_contact_list_view(
     props: &ChatViewProps<'_>,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
-    let mut strip = h_flex()
+    let mut root = v_flex().size_full().bg(gpui::white()).overflow_hidden();
+
+    let total_friends = props.snapshot.paired.len();
+    let online_friends = props.snapshot.online_count();
+    let subtitle = if total_friends == 0 {
+        "尚未添加好友设备".to_string()
+    } else {
+        format!("已添加 {total_friends} 台 · 在线 {online_friends} 台")
+    };
+
+    // 1. WeChat-style top bar with `+ 拉群`.
+    let mut header = h_flex()
         .w_full()
-        .px_3()
+        .px_3p5()
         .py_2()
-        .gap_1p5()
+        .gap_2()
         .items_center()
+        .justify_between()
         .bg(gpui::rgb(0xFBFBFD))
         .border_b_1()
-        .border_color(gpui::black().opacity(0.06));
-
-    let mut pills = h_flex().flex_1().min_w(px(0.0)).gap_1p5().flex_wrap();
-
-    if props.conversations.is_empty() {
-        pills = pills.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(gpui::rgb(INK_SUBTLE))
-                .child("暂无对话"),
-        );
-    } else {
-        for conv in props.conversations {
-            let selected = props.active_conversation_id == Some(conv.id.as_str());
-            let conv_id = conv.id.clone();
-            let online = is_conversation_online(conv, props.snapshot);
-
-            let mut pill = h_flex()
-                .id(SharedString::from(format!("chat-conv-{}", conv.id)))
-                .px_2p5()
-                .py_1()
-                .gap_1p5()
-                .items_center()
-                .rounded(px(7.0))
-                .cursor_pointer()
-                .text_size(px(12.0));
-
-            pill = if selected {
-                pill.bg(gpui::white())
-                    .text_color(gpui::rgb(INK_PRIMARY))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .border_1()
-                    .border_color(gpui::black().opacity(0.09))
-                    .shadow_xs()
-            } else {
-                pill.bg(gpui::black().opacity(0.04))
-                    .text_color(gpui::rgb(INK_MUTED))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .hover(|s| {
-                        s.bg(gpui::black().opacity(0.07))
-                            .text_color(gpui::rgb(INK_PRIMARY))
-                    })
-            };
-
-            if conv.kind == ConversationKind::Group {
-                pill = pill.child(
+        .border_color(gpui::black().opacity(0.06))
+        .child(
+            h_flex()
+                .gap_2()
+                .items_baseline()
+                .child(
                     div()
-                        .text_color(if selected {
-                            gpui::rgb(ACCENT_BLUE)
-                        } else {
-                            gpui::rgb(INK_SUBTLE)
-                        })
-                        .child(Icon::new(IconName::Users).xsmall()),
-                );
-            } else {
-                pill = pill.child(div().size(px(6.0)).rounded(px(3.0)).bg(if online {
-                    gpui::rgb(ONLINE_GREEN)
-                } else {
-                    gpui::rgb(INK_SUBTLE).opacity(0.45)
-                }));
-            }
-
-            pill = pill.child(
-                div()
-                    .max_w(px(120.0))
-                    .truncate()
-                    .child(SharedString::from(conv.title.clone())),
-            );
-
-            if conv.unread_count > 0 && !selected {
-                pill = pill.child(
-                    div()
-                        .px_1p5()
-                        .rounded(px(8.0))
-                        .bg(gpui::rgb(ACCENT_BLUE))
-                        .text_size(px(10.0))
+                        .text_size(px(13.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(gpui::white())
-                        .child(SharedString::from(conv.unread_count.to_string())),
-                );
-            }
-
-            pills = pills.child(pill.on_click(cx.listener(move |this, _, window, cx| {
-                this.select_conversation(conv_id.clone(), window, cx);
-            })));
-        }
-    }
-
-    strip = strip.child(pills);
+                        .text_color(gpui::rgb(INK_PRIMARY))
+                        .child("好友与设备"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(gpui::rgb(INK_SUBTLE))
+                        .child(SharedString::from(subtitle)),
+                ),
+        );
 
     if !props.snapshot.paired.is_empty() {
         let active = props.creating_group;
-        strip = strip.child(
+        header = header.child(
             div()
                 .id("chat-new-group-btn")
                 .flex_shrink_0()
@@ -232,7 +302,260 @@ fn render_conversation_strip(
         );
     }
 
-    strip.into_any_element()
+    root = root.child(header);
+
+    // 2. Optional inline group-creation drawer.
+    if props.creating_group {
+        root = root.child(render_group_creator(props, cx));
+    }
+
+    // 3. Optional feedback banner.
+    if let Some(hint) = props.status_hint
+        && !hint.trim().is_empty()
+    {
+        root = root.child(
+            div()
+                .w_full()
+                .px_3p5()
+                .py_1p5()
+                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.06))
+                .border_b_1()
+                .border_color(gpui::black().opacity(0.06))
+                .text_size(px(11.5))
+                .text_color(gpui::rgb(INK_PRIMARY))
+                .child(SharedString::from(hint.to_string())),
+        );
+    }
+
+    // 4. Vertical WeChat contact/conversation list or empty state.
+    let rows = build_contact_rows(
+        props.snapshot,
+        props.conversations,
+        props.file_shares,
+        props.settings,
+        props.kvm_status,
+    );
+
+    if rows.is_empty() {
+        root = root.child(render_empty_chat_state(cx));
+    } else {
+        let mut scroller = v_flex()
+            .id("chat-contact-list-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(props.chat_list_scroll_handle);
+
+        for row in rows {
+            scroller = scroller.child(render_contact_row(row, cx));
+        }
+        root = root.child(scroller);
+    }
+
+    root.into_any_element()
+}
+
+fn render_contact_row(row: ContactRow, cx: &mut gpui::Context<HistoryPanel>) -> AnyElement {
+    let is_group = row.kind == ConversationKind::Group;
+    let is_friend = row.trust_tier == Some(TrustTier::Friend);
+    let avatar_bg = if is_group {
+        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.12)
+    } else if row.is_online {
+        gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.13)
+    } else {
+        gpui::black().opacity(0.05)
+    };
+    let avatar_fg = if is_group {
+        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+    } else if row.is_online {
+        gpui::Hsla::from(gpui::rgb(0x1B7F37))
+    } else {
+        gpui::Hsla::from(gpui::rgb(INK_MUTED))
+    };
+
+    let avatar = div()
+        .relative()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size(px(40.0))
+        .rounded(px(10.0))
+        .bg(avatar_bg)
+        .text_color(avatar_fg)
+        .child(Icon::new(if is_group {
+            IconName::Users
+        } else {
+            IconName::Monitor
+        }))
+        .child(
+            div()
+                .absolute()
+                .right(px(-2.0))
+                .bottom(px(-2.0))
+                .size(px(11.0))
+                .rounded(px(6.0))
+                .bg(if row.is_online {
+                    gpui::rgb(ONLINE_GREEN)
+                } else {
+                    gpui::rgb(0xC7C7CC)
+                })
+                .border_2()
+                .border_color(gpui::white()),
+        );
+
+    let mut title_line = h_flex().w_full().gap_1p5().items_center().child(
+        div()
+            .truncate()
+            .text_size(px(13.5))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(gpui::rgb(INK_PRIMARY))
+            .child(SharedString::from(row.title.clone())),
+    );
+
+    let (tag_label, tag_bg, tag_fg) = if is_group {
+        (
+            format!("群聊 {}", row.member_count),
+            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.10),
+            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)),
+        )
+    } else if is_friend {
+        (
+            "好友".to_string(),
+            gpui::Hsla::from(gpui::rgb(0xFF9F0A)).opacity(0.14),
+            gpui::Hsla::from(gpui::rgb(0xB25000)),
+        )
+    } else {
+        (
+            "自用".to_string(),
+            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.12),
+            gpui::Hsla::from(gpui::rgb(0x1B7F37)),
+        )
+    };
+    title_line = title_line.child(
+        div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(4.0))
+            .bg(tag_bg)
+            .text_size(px(10.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(tag_fg)
+            .child(SharedString::from(tag_label)),
+    );
+
+    if let Some(edge) = row.kvm_edge {
+        title_line = title_line.child(
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(4.0))
+                .bg(gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.14))
+                .text_size(px(10.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui::rgb(0x1B7F37))
+                .child(SharedString::from(format!("键鼠 {}", edge.label()))),
+        );
+    }
+
+    if row.active_shares > 0 {
+        title_line = title_line.child(
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(4.0))
+                .bg(gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.12))
+                .text_size(px(10.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui::rgb(ACCENT_BLUE))
+                .child(SharedString::from(format!("共享 {}", row.active_shares))),
+        );
+    }
+
+    let time_str = if row.updated_at > 0 {
+        format_chat_time(row.updated_at)
+    } else {
+        String::new()
+    };
+
+    let mut right_col = v_flex().flex_shrink_0().items_end().gap_1p5();
+    if !time_str.is_empty() {
+        right_col = right_col.child(
+            div()
+                .text_size(px(10.5))
+                .text_color(gpui::rgb(INK_SUBTLE))
+                .child(SharedString::from(time_str)),
+        );
+    }
+    if row.unread_count > 0 {
+        right_col = right_col.child(
+            div()
+                .min_w(px(18.0))
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(9.0))
+                .bg(gpui::rgb(UNREAD_RED))
+                .text_size(px(10.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(gpui::white())
+                .child(SharedString::from(if row.unread_count > 99 {
+                    "99+".to_string()
+                } else {
+                    row.unread_count.to_string()
+                })),
+        );
+    } else {
+        right_col = right_col.child(
+            div()
+                .text_color(gpui::rgb(INK_SUBTLE).opacity(0.75))
+                .child(Icon::new(IconName::ChevronRight).xsmall()),
+        );
+    }
+
+    let peer_id = row.peer_id.clone();
+    let peer_title = row.title.clone();
+    let conv_id = row.conversation_id.clone();
+
+    h_flex()
+        .id(SharedString::from(format!("chat-contact-{}", row.key)))
+        .w_full()
+        .px_3p5()
+        .py_2p5()
+        .gap_3()
+        .items_center()
+        .cursor_pointer()
+        .border_b_1()
+        .border_color(gpui::black().opacity(0.055))
+        .hover(|s| s.bg(gpui::black().opacity(0.03)))
+        .child(avatar)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_1()
+                .child(title_line)
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(gpui::rgb(INK_MUTED))
+                        .child(SharedString::from(row.preview)),
+                ),
+        )
+        .child(right_col)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if let Some(pid) = peer_id.clone() {
+                this.open_dm_with_peer(pid, peer_title.clone(), window, cx);
+            } else if let Some(cid) = conv_id.clone() {
+                this.select_conversation(cid, window, cx);
+            }
+        }))
+        .into_any_element()
 }
 
 fn render_group_creator(
@@ -345,25 +668,85 @@ fn render_group_creator(
     box_el.child(chips).into_any_element()
 }
 
-fn render_conversation_banner(conv: &Conversation, snapshot: &DeviceSnapshot) -> AnyElement {
+fn direct_peer_for_conversation<'a>(
+    conv: &Conversation,
+    snapshot: &'a DeviceSnapshot,
+) -> Option<&'a PairedPeer> {
+    if conv.kind != ConversationKind::Direct {
+        return None;
+    }
+    conv.member_peer_ids
+        .first()
+        .and_then(|id| snapshot.paired.iter().find(|p| &p.peer_id == id))
+}
+
+fn render_chat_room(
+    conv: &Conversation,
+    props: &ChatViewProps<'_>,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
+    let remote_peer = direct_peer_for_conversation(conv, props.snapshot);
+
+    v_flex()
+        .size_full()
+        .bg(gpui::white())
+        .overflow_hidden()
+        .child(render_chat_room_header(
+            conv,
+            remote_peer,
+            props.snapshot,
+            props.settings,
+            props.file_shares,
+            props.kvm_status,
+            props.chat_panel,
+            cx,
+        ))
+        .child(render_message_list(
+            conv,
+            props.messages,
+            props.file_shares,
+            props.scroll_handle,
+            cx,
+        ))
+        .child(render_wechat_composer(
+            conv,
+            remote_peer,
+            props.settings,
+            props.file_shares,
+            props.share_port,
+            props.kvm_status,
+            props.chat_input,
+            props.chat_panel,
+            props.share_draft_mode,
+            props.status_hint,
+            cx,
+        ))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_chat_room_header(
+    conv: &Conversation,
+    remote_peer: Option<&PairedPeer>,
+    snapshot: &DeviceSnapshot,
+    settings: &Settings,
+    file_shares: &[FileShare],
+    kvm_status: &KvmRuntimeStatus,
+    chat_panel: ChatComposerPanel,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
     let subtitle = match conv.kind {
-        ConversationKind::Direct => {
-            let remote = conv
-                .member_peer_ids
-                .first()
-                .and_then(|id| snapshot.paired.iter().find(|p| &p.peer_id == id));
-            match remote {
-                Some(peer) if peer.trust_tier == TrustTier::Friend => {
-                    let state = if peer.is_online { "在线" } else { "离线" };
-                    format!("好友 · {state} · 剪贴板已隔离")
-                }
-                Some(peer) => {
-                    let state = if peer.is_online { "在线" } else { "离线" };
-                    format!("自用设备 · {state}")
-                }
-                None => "1 对 1 对话".to_string(),
+        ConversationKind::Direct => match remote_peer {
+            Some(peer) if peer.trust_tier == TrustTier::Friend => {
+                let state = if peer.is_online { "在线" } else { "离线" };
+                format!("好友 · {state} · 剪贴板隔离")
             }
-        }
+            Some(peer) => {
+                let state = if peer.is_online { "在线" } else { "离线" };
+                format!("自用设备 · {state}")
+            }
+            None => "1 对 1 对话".to_string(),
+        },
         ConversationKind::Group => {
             let total = conv.member_peer_ids.len() + 1;
             let online = conv
@@ -379,28 +762,168 @@ fn render_conversation_banner(conv: &Conversation, snapshot: &DeviceSnapshot) ->
             format!("群聊 · {total} 台设备（{online} 台在线）")
         }
     };
+    let online = is_conversation_online(conv, snapshot);
+
+    let conv_active_shares = file_shares
+        .iter()
+        .filter(|s| s.conversation_id == conv.id && s.is_active())
+        .count();
+
+    let kvm_edge = remote_peer
+        .filter(|p| p.trust_tier == TrustTier::SelfDevice && kvm_status.running)
+        .and_then(|p| collab::load_kvm_edges(settings).get(&p.peer_id).copied())
+        .filter(|&e| e != KvmEdge::Disabled);
+
+    let mut right_actions = h_flex().flex_shrink_0().gap_1p5().items_center();
+
+    if let Some(peer) = remote_peer
+        && !peer.is_online
+    {
+        let conn_id = peer.peer_id.clone();
+        right_actions = right_actions.child(
+            div()
+                .id("chat-header-connect-peer")
+                .px_2()
+                .py_0p5()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .bg(gpui::rgb(ACCENT_BLUE))
+                .hover(|s| s.opacity(0.9))
+                .text_size(px(11.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui::white())
+                .child("连接")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.connect_peer(conn_id.clone(), cx);
+                })),
+        );
+    }
+
+    if let Some(edge) = kvm_edge {
+        let selected = chat_panel == ChatComposerPanel::KvmControl;
+        right_actions = right_actions.child(
+            div()
+                .id("chat-header-kvm-pill")
+                .px_2()
+                .py_0p5()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .bg(if selected {
+                    gpui::Hsla::from(gpui::rgb(ONLINE_GREEN))
+                } else {
+                    gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.14)
+                })
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(if selected {
+                    gpui::white()
+                } else {
+                    gpui::Hsla::from(gpui::rgb(0x1B7F37))
+                })
+                .child(SharedString::from(format!("键鼠 {}", edge.label())))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_chat_panel(ChatComposerPanel::KvmControl, cx);
+                })),
+        );
+    }
+
+    if conv_active_shares > 0 {
+        let selected = chat_panel == ChatComposerPanel::FileShare;
+        right_actions = right_actions.child(
+            div()
+                .id("chat-header-share-pill")
+                .px_2()
+                .py_0p5()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .bg(if selected {
+                    gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                } else {
+                    gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.12)
+                })
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(if selected {
+                    gpui::white()
+                } else {
+                    gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                })
+                .child(SharedString::from(format!("共享 {conv_active_shares}")))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_chat_panel(ChatComposerPanel::FileShare, cx);
+                })),
+        );
+    }
 
     h_flex()
         .w_full()
-        .px_3p5()
-        .py_1p5()
+        .px_3()
+        .py_2()
+        .gap_2()
         .items_center()
         .justify_between()
+        .bg(gpui::rgb(0xFBFBFD))
         .border_b_1()
-        .border_color(gpui::black().opacity(0.05))
+        .border_color(gpui::black().opacity(0.06))
         .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui::rgb(INK_PRIMARY))
-                .child(SharedString::from(conv.title.clone())),
+            h_flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .id("chat-back-to-list")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(gpui::black().opacity(0.045))
+                        .hover(|s| {
+                            s.bg(gpui::black().opacity(0.09))
+                                .text_color(gpui::rgb(INK_PRIMARY))
+                        })
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(gpui::rgb(INK_MUTED))
+                        .child("‹ 返回")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.back_to_chat_list(cx);
+                        })),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(div().size(px(7.0)).rounded(px(4.0)).bg(if online {
+                                    gpui::rgb(ONLINE_GREEN)
+                                } else {
+                                    gpui::rgb(INK_SUBTLE).opacity(0.45)
+                                }))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(gpui::rgb(INK_PRIMARY))
+                                        .child(SharedString::from(conv.title.clone())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(gpui::rgb(INK_SUBTLE))
+                                .child(SharedString::from(subtitle)),
+                        ),
+                ),
         )
-        .child(
-            div()
-                .text_size(px(11.0))
-                .text_color(gpui::rgb(INK_SUBTLE))
-                .child(SharedString::from(subtitle)),
-        )
+        .child(right_actions)
         .into_any_element()
 }
 
@@ -439,7 +962,7 @@ fn render_message_list(
                     div()
                         .text_size(px(12.0))
                         .text_color(gpui::rgb(INK_SUBTLE))
-                        .child("支持文字、图片、P2P 文件副本，以及免下载 HTTP/WebDAV 网络共享"),
+                        .child("点击下方「+」即可发图片、传文件、共享目录、屏幕共享或键鼠控制"),
                 ),
         );
     } else {
@@ -978,10 +1501,16 @@ fn share_action_chip(
     chip.into_any_element()
 }
 
-fn render_composer(
-    _conv: &Conversation,
+#[allow(clippy::too_many_arguments)]
+fn render_wechat_composer(
+    conv: &Conversation,
+    remote_peer: Option<&PairedPeer>,
+    settings: &Settings,
+    file_shares: &[FileShare],
+    share_port: Option<u16>,
+    kvm_status: &KvmRuntimeStatus,
     chat_input: &Entity<InputState>,
-    share_drawer_open: bool,
+    chat_panel: ChatComposerPanel,
     share_draft_mode: ShareAccessMode,
     status_hint: Option<&str>,
     cx: &mut gpui::Context<HistoryPanel>,
@@ -992,131 +1521,6 @@ fn render_composer(
         .border_t_1()
         .border_color(gpui::black().opacity(0.06));
 
-    if share_drawer_open {
-        let is_rw = share_draft_mode.is_read_write();
-        wrap = wrap.child(
-            v_flex()
-                .w_full()
-                .px_3()
-                .py_2()
-                .gap_1p5()
-                .bg(gpui::rgb(HEADER_STRIP_BG))
-                .border_b_1()
-                .border_color(gpui::black().opacity(0.06))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(gpui::rgb(INK_MUTED))
-                                        .child("网络共享权限："),
-                                )
-                                .child(
-                                    div()
-                                        .id("share-mode-ro")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .bg(if !is_rw {
-                                            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.14)
-                                        } else {
-                                            gpui::white()
-                                        })
-                                        .text_color(if !is_rw {
-                                            gpui::rgb(ONLINE_GREEN)
-                                        } else {
-                                            gpui::rgb(INK_MUTED)
-                                        })
-                                        .border_1()
-                                        .border_color(if !is_rw {
-                                            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.32)
-                                        } else {
-                                            gpui::black().opacity(0.08)
-                                        })
-                                        .child("只读（推荐）")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_share_draft_mode(
-                                                ShareAccessMode::ReadOnly,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("share-mode-rw")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .bg(if is_rw {
-                                            gpui::Hsla::from(gpui::rgb(WARN_AMBER)).opacity(0.16)
-                                        } else {
-                                            gpui::white()
-                                        })
-                                        .text_color(if is_rw {
-                                            gpui::rgb(WARN_AMBER)
-                                        } else {
-                                            gpui::rgb(INK_MUTED)
-                                        })
-                                        .border_1()
-                                        .border_color(if is_rw {
-                                            gpui::Hsla::from(gpui::rgb(WARN_AMBER)).opacity(0.35)
-                                        } else {
-                                            gpui::black().opacity(0.08)
-                                        })
-                                        .child("可读写")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_share_draft_mode(
-                                                ShareAccessMode::ReadWrite,
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(share_action_chip(
-                                    "share-pick-file-btn".to_string(),
-                                    "共享文件",
-                                    true,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.pick_and_share_path(false, window, cx);
-                                    }),
-                                ))
-                                .child(share_action_chip(
-                                    "share-pick-dir-btn".to_string(),
-                                    "共享文件夹",
-                                    false,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.pick_and_share_path(true, window, cx);
-                                    }),
-                                )),
-                        ),
-                )
-                .children(is_rw.then(|| {
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(gpui::rgb(WARN_AMBER))
-                        .child("提示：可读写模式允许对端通过 WebDAV 直接修改或删除共享目录内文件，可随时一键停止共享。")
-                })),
-        );
-    }
-
     if let Some(hint) = status_hint
         && !hint.is_empty()
     {
@@ -1124,86 +1528,25 @@ fn render_composer(
             div()
                 .w_full()
                 .px_3()
-                .pt_1p5()
+                .py_1p5()
+                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.06))
+                .border_b_1()
+                .border_color(gpui::black().opacity(0.05))
                 .text_size(px(11.0))
-                .text_color(gpui::rgb(INK_MUTED))
+                .text_color(gpui::rgb(INK_PRIMARY))
                 .child(SharedString::from(hint.to_string())),
         );
     }
 
-    wrap.child(
+    // 1. Primary WeChat input row: [ Input ] [ + ] [ 发送 ]
+    let plus_active = chat_panel != ChatComposerPanel::None;
+    wrap = wrap.child(
         h_flex()
             .w_full()
             .px_3()
             .py_2()
             .gap_1p5()
             .items_center()
-            .child(
-                div()
-                    .id("chat-attach-file-btn")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(30.0))
-                    .rounded(px(7.0))
-                    .bg(gpui::white())
-                    .border_1()
-                    .border_color(gpui::black().opacity(0.10))
-                    .text_color(gpui::rgb(INK_MUTED))
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(gpui::black().opacity(0.04))
-                            .text_color(gpui::rgb(INK_PRIMARY))
-                    })
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new("发送图片或文件副本")
-                            .build(window, cx)
-                    })
-                    .child(Icon::new(IconName::FolderOpen).small())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.pick_and_send_chat_files(window, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .id("chat-share-network-btn")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(30.0))
-                    .rounded(px(7.0))
-                    .bg(if share_drawer_open {
-                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.14)
-                    } else {
-                        gpui::white()
-                    })
-                    .border_1()
-                    .border_color(if share_drawer_open {
-                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.35)
-                    } else {
-                        gpui::black().opacity(0.10)
-                    })
-                    .text_color(if share_drawer_open {
-                        gpui::rgb(ACCENT_BLUE)
-                    } else {
-                        gpui::rgb(INK_MUTED)
-                    })
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(gpui::black().opacity(0.04))
-                            .text_color(gpui::rgb(INK_PRIMARY))
-                    })
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(
-                            "网络共享（HTTP Range / WebDAV 免下载）",
-                        )
-                        .build(window, cx)
-                    })
-                    .child(Icon::new(IconName::FolderSync).small())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_share_drawer(cx);
-                    })),
-            )
             .child(
                 div()
                     .flex_1()
@@ -1215,6 +1558,51 @@ fn render_composer(
                     .border_1()
                     .border_color(gpui::black().opacity(0.10))
                     .child(Input::new(chat_input).appearance(false)),
+            )
+            .child(
+                div()
+                    .id("chat-plus-drawer-btn")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(30.0))
+                    .rounded(px(8.0))
+                    .bg(if plus_active {
+                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                    } else {
+                        gpui::white()
+                    })
+                    .border_1()
+                    .border_color(if plus_active {
+                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                    } else {
+                        gpui::black().opacity(0.12)
+                    })
+                    .text_size(px(17.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if plus_active {
+                        gpui::white()
+                    } else {
+                        gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
+                    })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if plus_active {
+                            s.opacity(0.90)
+                        } else {
+                            s.bg(gpui::black().opacity(0.04))
+                        }
+                    })
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            "更多功能：发图片、发文件、文件共享、屏幕共享、键鼠控制",
+                        )
+                        .build(window, cx)
+                    })
+                    .child(if plus_active { "×" } else { "+" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_chat_more_panel(cx);
+                    })),
             )
             .child(
                 div()
@@ -1233,24 +1621,187 @@ fn render_composer(
                         this.send_current_chat_text(window, cx);
                     })),
             ),
-    )
-    .into_any_element()
+    );
+
+    // 2. WeChat-style bottom expandable panel.
+    match chat_panel {
+        ChatComposerPanel::None => {}
+        ChatComposerPanel::MoreGrid => {
+            wrap = wrap.child(render_wechat_more_grid(
+                conv,
+                remote_peer,
+                file_shares,
+                kvm_status,
+                cx,
+            ));
+        }
+        ChatComposerPanel::FileShare => {
+            wrap = wrap.child(render_inline_file_share_panel(
+                conv,
+                file_shares,
+                share_port,
+                share_draft_mode,
+                cx,
+            ));
+        }
+        ChatComposerPanel::KvmControl => {
+            wrap = wrap.child(render_inline_kvm_panel(
+                remote_peer,
+                settings,
+                kvm_status,
+                cx,
+            ));
+        }
+    }
+
+    wrap.into_any_element()
 }
 
-fn render_empty_chat_state(
-    snapshot: &DeviceSnapshot,
+fn render_wechat_more_grid(
+    conv: &Conversation,
+    remote_peer: Option<&PairedPeer>,
+    file_shares: &[FileShare],
+    kvm_status: &KvmRuntimeStatus,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
-    let mut box_el = v_flex()
-        .flex_1()
-        .w_full()
-        .px_6()
-        .py_6()
-        .gap_3()
-        .items_center()
-        .justify_center();
+    let is_self_device = remote_peer.is_some_and(|p| p.trust_tier == TrustTier::SelfDevice);
+    let peer_online = remote_peer.is_some_and(|p| p.is_online);
+    let active_shares = file_shares
+        .iter()
+        .filter(|s| s.conversation_id == conv.id && s.is_active())
+        .count();
 
-    box_el = box_el
+    let screen_peer_id = remote_peer.map(|p| p.peer_id.clone());
+    let share_label = if active_shares > 0 {
+        format!("文件共享({active_shares})")
+    } else {
+        "文件共享".to_string()
+    };
+    let kvm_label = if kvm_status.running && is_self_device {
+        "键鼠·运行中".to_string()
+    } else {
+        "键鼠控制".to_string()
+    };
+
+    h_flex()
+        .w_full()
+        .px_3()
+        .py_3()
+        .gap_2()
+        .bg(gpui::rgb(HEADER_STRIP_BG))
+        .border_t_1()
+        .border_color(gpui::black().opacity(0.06))
+        .child(wechat_action_tile(
+            "wechat-act-image",
+            IconName::FolderOpen,
+            "发图片".to_string(),
+            true,
+            false,
+            "选择图片直接发送预览",
+            cx.listener(|this, _, window, cx| {
+                this.pick_and_send_chat_images(window, cx);
+            }),
+        ))
+        .child(wechat_action_tile(
+            "wechat-act-file",
+            IconName::FolderOpen,
+            "发文件".to_string(),
+            true,
+            false,
+            "P2P 点对点发送文件副本",
+            cx.listener(|this, _, window, cx| {
+                this.pick_and_send_chat_files(window, cx);
+            }),
+        ))
+        .child(wechat_action_tile(
+            "wechat-act-share",
+            IconName::FolderSync,
+            share_label,
+            true,
+            active_shares > 0,
+            "HTTP / WebDAV 零拷贝共享文件与文件夹",
+            cx.listener(|this, _, _, cx| {
+                this.open_chat_panel(ChatComposerPanel::FileShare, cx);
+            }),
+        ))
+        .child(wechat_action_tile(
+            "wechat-act-screen",
+            IconName::Monitor,
+            "屏幕共享".to_string(),
+            is_self_device && peer_online,
+            false,
+            if !is_self_device {
+                "出于隐私隔离，仅「自用设备」支持屏幕共享"
+            } else if !peer_online {
+                "设备当前离线，请先点击顶部「连接」"
+            } else {
+                "内置 P2P 免中转直连远程屏幕"
+            },
+            cx.listener(move |this, _, _, cx| {
+                if let Some(pid) = screen_peer_id.clone() {
+                    this.connect_peer_screen(pid, cx);
+                } else {
+                    this.set_chat_hint("屏幕共享仅支持 1 对 1「自用设备」会话".to_string(), cx);
+                }
+            }),
+        ))
+        .child(wechat_action_tile(
+            "wechat-act-kvm",
+            IconName::Keyboard,
+            kvm_label,
+            is_self_device,
+            kvm_status.running && is_self_device,
+            if is_self_device {
+                "内置 P2P 跨屏键鼠协同（Ctrl+Alt+Esc 释放）"
+            } else {
+                "出于隐私隔离，仅「自用设备」支持键鼠控制"
+            },
+            cx.listener(move |this, _, _, cx| {
+                if is_self_device {
+                    this.open_chat_panel(ChatComposerPanel::KvmControl, cx);
+                } else {
+                    this.set_chat_hint("键鼠控制仅支持 1 对 1「自用设备」会话".to_string(), cx);
+                }
+            }),
+        ))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wechat_action_tile(
+    id: &'static str,
+    icon: IconName,
+    label: String,
+    enabled: bool,
+    highlighted: bool,
+    tooltip: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let icon_bg = if highlighted {
+        gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.15)
+    } else if enabled {
+        gpui::white()
+    } else {
+        gpui::black().opacity(0.03)
+    };
+    let icon_fg = if highlighted {
+        gpui::Hsla::from(gpui::rgb(0x1B7F37))
+    } else if enabled {
+        gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
+    } else {
+        gpui::Hsla::from(gpui::rgb(INK_SUBTLE)).opacity(0.6)
+    };
+
+    v_flex()
+        .id(id)
+        .flex_1()
+        .min_w(px(0.0))
+        .gap_1p5()
+        .items_center()
+        .cursor_pointer()
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
+        })
         .child(
             div()
                 .flex()
@@ -1258,6 +1809,520 @@ fn render_empty_chat_state(
                 .justify_center()
                 .size(px(40.0))
                 .rounded(px(11.0))
+                .bg(icon_bg)
+                .border_1()
+                .border_color(if highlighted {
+                    gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.35)
+                } else {
+                    gpui::black().opacity(0.08)
+                })
+                .text_color(icon_fg)
+                .hover(|s| {
+                    if enabled {
+                        s.bg(gpui::rgb(ACCENT_BLUE).opacity(0.08))
+                            .border_color(gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.3))
+                    } else {
+                        s
+                    }
+                })
+                .child(Icon::new(icon).small()),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(if enabled {
+                    gpui::rgb(INK_PRIMARY)
+                } else {
+                    gpui::rgb(INK_SUBTLE)
+                })
+                .child(SharedString::from(label)),
+        )
+        .on_click(on_click)
+        .into_any_element()
+}
+
+fn render_inline_file_share_panel(
+    conv: &Conversation,
+    file_shares: &[FileShare],
+    share_port: Option<u16>,
+    share_draft_mode: ShareAccessMode,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
+    let is_rw = share_draft_mode.is_read_write();
+    let conv_shares: Vec<&FileShare> = file_shares
+        .iter()
+        .filter(|s| s.conversation_id == conv.id && s.is_active())
+        .collect();
+    let port_label = share_port
+        .map(|p| format!("HTTP/WebDAV :{p}"))
+        .unwrap_or_else(|| "HTTP/WebDAV".to_string());
+
+    let mut panel = v_flex()
+        .w_full()
+        .px_3()
+        .py_2p5()
+        .gap_2()
+        .bg(gpui::rgb(HEADER_STRIP_BG))
+        .border_t_1()
+        .border_color(gpui::black().opacity(0.06))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(INK_PRIMARY))
+                                .child("文件共享（免下载）"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(gpui::rgb(INK_SUBTLE))
+                                .child(SharedString::from(port_label)),
+                        ),
+                )
+                .child(share_action_chip(
+                    "chat-share-panel-back".to_string(),
+                    "‹ 返回",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.open_chat_panel(ChatComposerPanel::MoreGrid, cx);
+                    }),
+                )),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(gpui::rgb(INK_MUTED))
+                                .child("权限："),
+                        )
+                        .child(
+                            div()
+                                .id("share-mode-ro")
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .bg(if !is_rw {
+                                    gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.14)
+                                } else {
+                                    gpui::white()
+                                })
+                                .text_color(if !is_rw {
+                                    gpui::rgb(ONLINE_GREEN)
+                                } else {
+                                    gpui::rgb(INK_MUTED)
+                                })
+                                .border_1()
+                                .border_color(if !is_rw {
+                                    gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.32)
+                                } else {
+                                    gpui::black().opacity(0.08)
+                                })
+                                .child("只读（推荐）")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_share_draft_mode(ShareAccessMode::ReadOnly, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("share-mode-rw")
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .bg(if is_rw {
+                                    gpui::Hsla::from(gpui::rgb(WARN_AMBER)).opacity(0.16)
+                                } else {
+                                    gpui::white()
+                                })
+                                .text_color(if is_rw {
+                                    gpui::rgb(WARN_AMBER)
+                                } else {
+                                    gpui::rgb(INK_MUTED)
+                                })
+                                .border_1()
+                                .border_color(if is_rw {
+                                    gpui::Hsla::from(gpui::rgb(WARN_AMBER)).opacity(0.35)
+                                } else {
+                                    gpui::black().opacity(0.08)
+                                })
+                                .child("可读写")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_share_draft_mode(ShareAccessMode::ReadWrite, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(share_action_chip(
+                            "share-pick-file-btn".to_string(),
+                            "共享文件",
+                            true,
+                            cx.listener(|this, _, window, cx| {
+                                this.pick_and_share_path(false, window, cx);
+                            }),
+                        ))
+                        .child(share_action_chip(
+                            "share-pick-dir-btn".to_string(),
+                            "共享文件夹",
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                this.pick_and_share_path(true, window, cx);
+                            }),
+                        )),
+                ),
+        )
+        .children(is_rw.then(|| {
+            div()
+                .text_size(px(10.5))
+                .text_color(gpui::rgb(WARN_AMBER))
+                .child("可读写模式允许对端通过 WebDAV 直接修改目录内文件，可随时一键停止共享。")
+        }));
+
+    if !conv_shares.is_empty() {
+        let mut list = v_flex()
+            .w_full()
+            .gap_1()
+            .pt_1()
+            .border_t_1()
+            .border_color(gpui::black().opacity(0.06))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(gpui::rgb(INK_SUBTLE))
+                    .child(SharedString::from(format!(
+                        "当前生效中的共享（{}）",
+                        conv_shares.len()
+                    ))),
+            );
+        for share in conv_shares.into_iter().take(4) {
+            let role = if share.is_local { "本机" } else { "对端" };
+            let mode = if share.access_mode.is_read_write() {
+                "可读写"
+            } else {
+                "只读"
+            };
+            let title = format!("{} · {role} · {mode}", share.display_name);
+            let mut row_actions = h_flex().flex_shrink_0().gap_1();
+            if share.is_local {
+                let toggle_id = share.id.clone();
+                let revoke_id = share.id.clone();
+                row_actions = row_actions
+                    .child(share_action_chip(
+                        format!("inline-share-mode-{}", share.id),
+                        if share.access_mode.is_read_write() {
+                            "切只读"
+                        } else {
+                            "切读写"
+                        },
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_file_share_access_mode(toggle_id.clone(), cx);
+                        }),
+                    ))
+                    .child(share_action_chip(
+                        format!("inline-share-stop-{}", share.id),
+                        "停止",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.revoke_file_share(revoke_id.clone(), cx);
+                        }),
+                    ));
+            } else if let Some(url) = share.primary_url() {
+                let open_url = url.to_string();
+                let copy_url = url.to_string();
+                if share.is_dir {
+                    row_actions = row_actions.child(share_action_chip(
+                        format!("inline-share-mount-{}", share.id),
+                        "挂载",
+                        true,
+                        cx.listener(move |_, _, _, _| {
+                            mount_webdav_url(&open_url);
+                        }),
+                    ));
+                } else {
+                    row_actions = row_actions.child(share_action_chip(
+                        format!("inline-share-open-{}", share.id),
+                        "打开",
+                        true,
+                        cx.listener(move |_, _, _, _| {
+                            open_remote_url(&open_url);
+                        }),
+                    ));
+                }
+                row_actions = row_actions.child(share_action_chip(
+                    format!("inline-share-copy-{}", share.id),
+                    "复制",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.copy_share_url(copy_url.clone(), cx);
+                    }),
+                ));
+            }
+            list = list.child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(6.0))
+                    .bg(gpui::white())
+                    .border_1()
+                    .border_color(gpui::black().opacity(0.06))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(gpui::rgb(INK_PRIMARY))
+                            .child(SharedString::from(title)),
+                    )
+                    .child(row_actions),
+            );
+        }
+        panel = panel.child(list);
+    }
+
+    panel.into_any_element()
+}
+
+fn render_inline_kvm_panel(
+    remote_peer: Option<&PairedPeer>,
+    settings: &Settings,
+    kvm_status: &KvmRuntimeStatus,
+    cx: &mut gpui::Context<HistoryPanel>,
+) -> AnyElement {
+    let port = collab::load_kvm_port(settings);
+    let edges = collab::load_kvm_edges(settings);
+
+    let (status_label, status_bg, status_fg) = if kvm_status.running {
+        (
+            format!("运行中 · :{port} · {} 台", kvm_status.active_peers),
+            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.14),
+            gpui::Hsla::from(gpui::rgb(0x1B7F37)),
+        )
+    } else {
+        (
+            format!("已内置 · :{port}"),
+            gpui::black().opacity(0.05),
+            gpui::Hsla::from(gpui::rgb(INK_MUTED)),
+        )
+    };
+
+    let mut panel = v_flex()
+        .w_full()
+        .px_3()
+        .py_2p5()
+        .gap_2()
+        .bg(gpui::rgb(HEADER_STRIP_BG))
+        .border_t_1()
+        .border_color(gpui::black().opacity(0.06))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(INK_PRIMARY))
+                                .child("键鼠控制（内置 P2P KVM）"),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(5.0))
+                                .bg(status_bg)
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(status_fg)
+                                .child(SharedString::from(status_label)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(share_action_chip(
+                            "collab-kvm-toggle".to_string(),
+                            if kvm_status.running {
+                                "停止"
+                            } else {
+                                "启动"
+                            },
+                            !kvm_status.running,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_kvm(cx);
+                            }),
+                        ))
+                        .child(share_action_chip(
+                            "chat-kvm-panel-back".to_string(),
+                            "‹ 返回",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_chat_panel(ChatComposerPanel::MoreGrid, cx);
+                            }),
+                        )),
+                ),
+        );
+
+    if let Some(err) = &kvm_status.last_error {
+        let mut warn_row = h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(10.5))
+                    .text_color(gpui::rgb(WARN_AMBER))
+                    .child(SharedString::from(err.clone())),
+            );
+        if cfg!(target_os = "macos") && !crate::clipboard::paste_permission() {
+            warn_row = warn_row.child(share_action_chip(
+                "collab-kvm-open-accessibility".to_string(),
+                "前往授权",
+                true,
+                |_, _, _| {
+                    let _ = crate::clipboard::open_paste_permission_settings();
+                },
+            ));
+        }
+        panel = panel.child(warn_row);
+    }
+
+    if let Some(peer) = remote_peer
+        && peer.trust_tier == TrustTier::SelfDevice
+    {
+        let current_edge = edges.get(&peer.peer_id).copied().unwrap_or_default();
+        let host =
+            crate::sync_runtime::peer_lan_host(&peer.peer_id).or_else(|| peer.preferred_host());
+        let subtitle = match host {
+            Some(ip) => format!("屏幕方位（{ip}）："),
+            None => "屏幕方位（等待局域网地址）：".to_string(),
+        };
+
+        let mut edge_bar = h_flex().gap_1().flex_wrap();
+        for edge in KvmEdge::ALL {
+            let selected = edge == current_edge;
+            let peer_id = peer.peer_id.clone();
+            edge_bar = edge_bar.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "kvm-edge-{}-{:?}",
+                        peer.peer_id, edge
+                    )))
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .bg(if selected {
+                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                    } else {
+                        gpui::white()
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                    } else {
+                        gpui::black().opacity(0.09)
+                    })
+                    .text_color(if selected {
+                        gpui::white()
+                    } else {
+                        gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
+                    })
+                    .child(edge.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_kvm_peer_edge(peer_id.clone(), edge, cx);
+                    })),
+            );
+        }
+
+        panel = panel.child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(gpui::rgb(INK_MUTED))
+                        .child(SharedString::from(subtitle)),
+                )
+                .child(edge_bar),
+        );
+    }
+
+    panel
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(gpui::rgb(INK_SUBTLE))
+                .child(
+                    "选择方位并启动后，鼠标滑过对应屏幕边缘即可跨屏控制 · Ctrl+Alt+Esc 随时释放",
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_empty_chat_state(cx: &mut gpui::Context<HistoryPanel>) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .w_full()
+        .px_6()
+        .py_6()
+        .gap_3()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(44.0))
+                .rounded(px(12.0))
                 .bg(gpui::rgb(ACCENT_BLUE).opacity(0.10))
                 .text_color(gpui::rgb(ACCENT_BLUE))
                 .child(Icon::new(IconName::MessageSquare).small()),
@@ -1267,85 +2332,32 @@ fn render_empty_chat_state(
                 .text_size(px(14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(gpui::rgb(INK_PRIMARY))
-                .child("多终端对话与文件互传"),
-        );
-
-    if snapshot.paired.is_empty() {
-        box_el = box_el
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(gpui::rgb(INK_MUTED))
-                    .child("先在「设备」页配对一台终端或好友设备，即可在这里发消息、拉群、点对点传文件。"),
-            )
-            .child(
-                div()
-                    .id("chat-empty-goto-devices")
-                    .mt_1()
-                    .px_3p5()
-                    .py_1p5()
-                    .rounded(px(8.0))
-                    .bg(gpui::rgb(ACCENT_BLUE))
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(gpui::white())
-                    .cursor_pointer()
-                    .child("前往设备页配对")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_active_tab(PanelTab::Devices, window, cx);
-                    })),
-            );
-    } else {
-        box_el = box_el.child(
+                .child("还没有添加好友设备"),
+        )
+        .child(
             div()
                 .text_size(px(12.0))
                 .text_color(gpui::rgb(INK_MUTED))
-                .child("点击下方已配对设备发起私聊，或点击右上角「+ 拉群」创建多端群聊。"),
-        );
-
-        let mut quick = h_flex().gap_2().flex_wrap().justify_center();
-        for peer in &snapshot.paired {
-            let peer_id = peer.peer_id.clone();
-            let peer_name = peer.label();
-            let label = format!("{} · {}", peer_name, peer.trust_label());
-            let online = peer.is_online;
-            quick = quick.child(
-                h_flex()
-                    .id(SharedString::from(format!(
-                        "chat-quick-dm-{}",
-                        peer.peer_id
-                    )))
-                    .px_3()
-                    .py_1p5()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded(px(8.0))
-                    .bg(gpui::rgb(HEADER_STRIP_BG))
-                    .border_1()
-                    .border_color(gpui::black().opacity(0.08))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(gpui::black().opacity(0.06)))
-                    .child(div().size(px(6.0)).rounded(px(3.0)).bg(if online {
-                        gpui::rgb(ONLINE_GREEN)
-                    } else {
-                        gpui::rgb(INK_SUBTLE).opacity(0.45)
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(gpui::rgb(INK_PRIMARY))
-                            .child(SharedString::from(label)),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_dm_with_peer(peer_id.clone(), peer_name.clone(), window, cx);
-                    })),
-            );
-        }
-        box_el = box_el.child(quick);
-    }
-
-    box_el.into_any_element()
+                .child("先在「添加好友」页配对设备后，点击好友即可发消息、传图片、共享文件、控屏与键鼠协同。"),
+        )
+        .child(
+            div()
+                .id("chat-empty-goto-devices")
+                .mt_1()
+                .px_3p5()
+                .py_1p5()
+                .rounded(px(8.0))
+                .bg(gpui::rgb(ACCENT_BLUE))
+                .text_size(px(12.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui::white())
+                .cursor_pointer()
+                .child("去添加好友")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_active_tab(PanelTab::Devices, window, cx);
+                })),
+        )
+        .into_any_element()
 }
 
 fn is_conversation_online(conv: &Conversation, snapshot: &DeviceSnapshot) -> bool {
@@ -1525,5 +2537,70 @@ mod tests {
             http_to_dav_url("https://host/s/id/tok/"),
             "davs://host/s/id/tok/"
         );
+    }
+
+    #[test]
+    fn contact_list_includes_all_paired_devices_and_groups_in_activity_order() {
+        let paired = vec![
+            PairedPeer {
+                peer_id: "peer-a".into(),
+                display_name: "LinuxDesktop".into(),
+                is_online: true,
+                trust_tier: TrustTier::SelfDevice,
+                addresses: vec!["/ip4/192.168.1.10/tcp/31774".into()],
+                last_good_addr: None,
+                auto_connect: true,
+            },
+            PairedPeer {
+                peer_id: "peer-b".into(),
+                display_name: "FriendLaptop".into(),
+                is_online: false,
+                trust_tier: TrustTier::Friend,
+                addresses: vec![],
+                last_good_addr: None,
+                auto_connect: true,
+            },
+        ];
+        let snap = DeviceSnapshot::from_parts(
+            paired,
+            Vec::new(),
+            Vec::new(),
+            crate::sync_runtime::SyncStatus::default(),
+        );
+        let conversations = vec![
+            Conversation {
+                id: "dm:local:peer-b".into(),
+                kind: ConversationKind::Direct,
+                title: "FriendLaptop".into(),
+                member_peer_ids: vec!["peer-b".into()],
+                created_at: 1000,
+                updated_at: 5000,
+                unread_count: 2,
+                last_message_preview: "hello from friend".into(),
+            },
+            Conversation {
+                id: "grp:team".into(),
+                kind: ConversationKind::Group,
+                title: "Design Group".into(),
+                member_peer_ids: vec!["peer-a".into(), "peer-b".into()],
+                created_at: 1000,
+                updated_at: 3000,
+                unread_count: 0,
+                last_message_preview: "group ping".into(),
+            },
+        ];
+        let settings = Settings::default();
+        let kvm_status = KvmRuntimeStatus::default();
+
+        let rows = build_contact_rows(&snap, &conversations, &[], &settings, &kvm_status);
+        assert_eq!(rows.len(), 3);
+        // Most recent activity first (peer-b @ 5000), then group @ 3000, then new paired peer-a @ 0.
+        assert_eq!(rows[0].title, "FriendLaptop");
+        assert_eq!(rows[0].unread_count, 2);
+        assert_eq!(rows[0].preview, "hello from friend");
+        assert_eq!(rows[1].title, "Design Group");
+        assert_eq!(rows[1].kind, ConversationKind::Group);
+        assert_eq!(rows[2].title, "LinuxDesktop");
+        assert!(rows[2].is_online);
     }
 }

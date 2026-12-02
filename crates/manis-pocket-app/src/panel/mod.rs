@@ -114,21 +114,19 @@ pub(crate) struct HistoryPanel {
     creating_group: bool,
     /// Remote peer IDs toggled into the group draft.
     group_draft_members: Vec<String>,
-    /// Whether the inline network-share permission bar above the composer is expanded.
-    share_drawer_open: bool,
+    /// Expandable WeChat-style tray inside the active chat room (`+` grid / FileShare / KVM).
+    chat_panel: chat::ChatComposerPanel,
     /// Access permission selected for the next outgoing network share (defaults to ReadOnly).
     share_draft_mode: manis_pocket_core::chat::ShareAccessMode,
+    /// Scroll handle for the outer WeChat friend/conversation list.
+    chat_list_scroll_handle: gpui::ScrollHandle,
     /// Scroll handle for the `对话` message timeline.
     chat_scroll_handle: gpui::ScrollHandle,
-    /// Scroll handle for the `共享` tab center.
-    shares_scroll_handle: gpui::ScrollHandle,
-    /// Scroll handle for the `设备` tab.
+    /// Scroll handle for the `添加好友` tab.
     devices_scroll_handle: gpui::ScrollHandle,
-    /// Brief feedback banner inside the `共享` tab (KVM / screen-share actions).
-    collab_status_hint: Option<String>,
-    /// Brief feedback banner inside the `设备` tab (connect / disconnect / add-peer).
+    /// Brief feedback banner inside the `添加好友` tab (connect / disconnect / add-peer).
     device_status_hint: Option<String>,
-    /// Brief feedback banner above the composer (e.g. file send error or link copied).
+    /// Brief feedback banner inside `对话` (file send, file share, screen share, KVM).
     chat_status_hint: Option<String>,
     /// Temporarily disables popup auto-dismiss while a native file picker is open.
     suppress_popup_blur: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -300,11 +298,9 @@ impl HistoryPanel {
 
         let device_snapshot = load_device_snapshot(&history);
         let conversations = history.list_conversations().unwrap_or_default();
-        let active_conversation_id = conversations.first().map(|c| c.id.clone());
-        let chat_messages = active_conversation_id
-            .as_deref()
-            .and_then(|id| history.list_chat_messages(id, 200).ok())
-            .unwrap_or_default();
+        // WeChat-style two-level navigation: always start on the friend/device list.
+        let active_conversation_id = None;
+        let chat_messages = Vec::new();
         let file_shares = history.list_file_shares().unwrap_or_default();
 
         Self {
@@ -353,12 +349,11 @@ impl HistoryPanel {
             file_shares,
             creating_group: false,
             group_draft_members: Vec::new(),
-            share_drawer_open: false,
+            chat_panel: chat::ChatComposerPanel::None,
             share_draft_mode: manis_pocket_core::chat::ShareAccessMode::ReadOnly,
+            chat_list_scroll_handle: gpui::ScrollHandle::new(),
             chat_scroll_handle: gpui::ScrollHandle::new(),
-            shares_scroll_handle: gpui::ScrollHandle::new(),
             devices_scroll_handle: gpui::ScrollHandle::new(),
-            collab_status_hint: None,
             device_status_hint: None,
             chat_status_hint: None,
             suppress_popup_blur,
@@ -384,14 +379,12 @@ impl HistoryPanel {
         }
         self.active_tab = tab;
         if tab == PanelTab::Chat {
-            self.reload_chat(true);
+            self.reload_chat(self.active_conversation_id.is_some());
             if self.active_conversation_id.is_some() {
                 let focus_handle = self.chat_input.read(cx).focus_handle(cx);
                 window.focus(&focus_handle, cx);
                 self.chat_scroll_handle.scroll_to_bottom();
             }
-        } else if tab == PanelTab::Shares {
-            self.file_shares = self.history.list_file_shares().unwrap_or_default();
         }
         cx.notify();
     }
@@ -533,6 +526,7 @@ impl HistoryPanel {
             Ok(conv) => {
                 self.active_conversation_id = Some(conv.id);
                 self.creating_group = false;
+                self.chat_panel = chat::ChatComposerPanel::None;
                 self.chat_status_hint = None;
                 self.active_tab = PanelTab::Chat;
                 self.cancel_image_preview(cx);
@@ -558,11 +552,67 @@ impl HistoryPanel {
         cx: &mut Context<Self>,
     ) {
         self.active_conversation_id = Some(conv_id);
+        self.chat_panel = chat::ChatComposerPanel::None;
         self.chat_status_hint = None;
         self.reload_chat(true);
         let focus_handle = self.chat_input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         self.chat_scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Returns from the active chat room back to the outer WeChat friend/device list.
+    pub(crate) fn back_to_chat_list(&mut self, cx: &mut Context<Self>) {
+        self.active_conversation_id = None;
+        self.chat_panel = chat::ChatComposerPanel::None;
+        self.chat_status_hint = None;
+        self.chat_messages.clear();
+        self.device_snapshot = load_device_snapshot(&self.history);
+        self.reload_chat(false);
+        cx.notify();
+    }
+
+    /// Toggles the WeChat-style `+` action drawer (or collapses any active sub-panel).
+    pub(crate) fn toggle_chat_more_panel(&mut self, cx: &mut Context<Self>) {
+        self.chat_panel = if self.chat_panel == chat::ChatComposerPanel::None {
+            chat::ChatComposerPanel::MoreGrid
+        } else {
+            chat::ChatComposerPanel::None
+        };
+        cx.notify();
+    }
+
+    /// Switches the bottom WeChat drawer to a specific sub-panel (`MoreGrid` / `FileShare` / `KvmControl`).
+    pub(crate) fn open_chat_panel(
+        &mut self,
+        panel: chat::ChatComposerPanel,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_panel = panel;
+        if panel == chat::ChatComposerPanel::FileShare {
+            self.file_shares = self.history.list_file_shares().unwrap_or_default();
+        }
+        cx.notify();
+    }
+
+    /// Toggles a specific sub-panel open or closed (used by chat-header status pills).
+    pub(crate) fn toggle_chat_panel(
+        &mut self,
+        panel: chat::ChatComposerPanel,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_panel == panel {
+            self.chat_panel = chat::ChatComposerPanel::None;
+        } else {
+            self.open_chat_panel(panel, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    /// Displays a transient feedback banner inside the `对话` tab.
+    pub(crate) fn set_chat_hint(&mut self, message: String, cx: &mut Context<Self>) {
+        self.chat_status_hint = Some(message);
         cx.notify();
     }
 
@@ -657,10 +707,24 @@ impl HistoryPanel {
         cx.notify();
     }
 
+    /// Opens the OS file picker to send images directly into the active conversation.
+    pub(crate) fn pick_and_send_chat_images(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pick_and_send_chat_paths("选择要发送的图片（PNG / JPG / WebP / GIF）", window, cx);
+    }
+
     /// Opens the OS file picker and sends each chosen image or file copy into the
     /// active conversation without dismissing the popup on focus loss.
-    pub(crate) fn pick_and_send_chat_files(
+    pub(crate) fn pick_and_send_chat_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_and_send_chat_paths("选择要发送的文件副本", window, cx);
+    }
+
+    fn pick_and_send_chat_paths(
         &mut self,
+        prompt_text: &'static str,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -676,7 +740,7 @@ impl HistoryPanel {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("选择要发送的图片或文件副本".into()),
+            prompt: Some(prompt_text.into()),
         });
 
         cx.spawn(async move |this, cx| {
@@ -697,6 +761,7 @@ impl HistoryPanel {
                 }
             }
             let _ = this.update(cx, |panel, cx| {
+                panel.chat_panel = chat::ChatComposerPanel::None;
                 panel.chat_status_hint = last_error;
                 panel.reload_chat(true);
                 panel.chat_scroll_handle.scroll_to_bottom();
@@ -704,12 +769,6 @@ impl HistoryPanel {
             });
         })
         .detach();
-    }
-
-    /// Toggles the inline network-share permission bar above the chat composer.
-    pub(crate) fn toggle_share_drawer(&mut self, cx: &mut Context<Self>) {
-        self.share_drawer_open = !self.share_drawer_open;
-        cx.notify();
     }
 
     /// Selects Read-Only or Read-Write for the next outgoing network share.
@@ -763,7 +822,7 @@ impl HistoryPanel {
             let _ = this.update(cx, |panel, cx| {
                 match result {
                     Ok((share, _)) => {
-                        panel.share_drawer_open = false;
+                        panel.chat_panel = chat::ChatComposerPanel::None;
                         panel.chat_status_hint = Some(format!(
                             "已发起网络共享：{}（{}）",
                             share.display_name,
@@ -839,7 +898,6 @@ impl HistoryPanel {
     pub(crate) fn copy_share_url(&mut self, url: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
         self.chat_status_hint = Some("已复制网络共享链接到剪贴板".to_string());
-        self.collab_status_hint = Some("已复制网络共享链接到剪贴板".to_string());
         cx.notify();
     }
 
@@ -861,19 +919,19 @@ impl HistoryPanel {
     pub(crate) fn toggle_kvm(&mut self, cx: &mut Context<Self>) {
         if crate::collab::kvm_status().running {
             crate::collab::stop_kvm();
-            self.collab_status_hint = Some("已停止内置键鼠共享".to_string());
+            self.chat_status_hint = Some("已停止内置键鼠控制".to_string());
         } else {
             let entries = self.build_kvm_peer_entries();
             let port = crate::collab::load_kvm_port(&self.settings);
             match crate::collab::start_kvm(port, &entries) {
                 Ok(st) => {
-                    self.collab_status_hint = Some(format!(
-                        "已启动内置键鼠共享（UDP :{} · {} · 已配置 {} 台自用设备）",
+                    self.chat_status_hint = Some(format!(
+                        "已启动内置键鼠控制（UDP :{} · {} · 已配置 {} 台）",
                         st.port, st.backend_label, st.active_peers
                     ));
                 }
                 Err(err) => {
-                    self.collab_status_hint = Some(err);
+                    self.chat_status_hint = Some(err);
                 }
             }
         }
@@ -893,17 +951,17 @@ impl HistoryPanel {
             let port = crate::collab::load_kvm_port(&self.settings);
             match crate::collab::start_kvm(port, &entries) {
                 Ok(_) => {
-                    self.collab_status_hint = Some(format!(
+                    self.chat_status_hint = Some(format!(
                         "已更新屏幕方位为「{}」并热重载内置 KVM",
                         edge.label()
                     ));
                 }
                 Err(err) => {
-                    self.collab_status_hint = Some(err);
+                    self.chat_status_hint = Some(err);
                 }
             }
         } else {
-            self.collab_status_hint = Some(format!("已保存屏幕方位：{}", edge.label()));
+            self.chat_status_hint = Some(format!("已保存屏幕方位：{}", edge.label()));
         }
         cx.notify();
     }
@@ -920,20 +978,20 @@ impl HistoryPanel {
             .find(|p| p.peer_id == peer_id)
             .cloned();
         let Some(peer) = peer_opt else {
-            self.collab_status_hint = Some("未找到该配对设备".to_string());
+            self.chat_status_hint = Some("未找到该配对设备".to_string());
             cx.notify();
             return;
         };
         if peer.trust_tier != manis_pocket_core::chat::TrustTier::SelfDevice {
             let msg = "出于安全隔离，仅支持连接「自用设备」的屏幕".to_string();
-            self.collab_status_hint = Some(msg.clone());
+            self.chat_status_hint = Some(msg.clone());
             self.device_status_hint = Some(msg);
             cx.notify();
             return;
         }
         if !peer.is_online {
-            let msg = "设备当前未连接，请先在「设备」页点击「连接」后再直连屏幕".to_string();
-            self.collab_status_hint = Some(msg.clone());
+            let msg = "设备当前离线，请先点击「连接」后再直连屏幕".to_string();
+            self.chat_status_hint = Some(msg.clone());
             self.device_status_hint = Some(msg);
             cx.notify();
             return;
@@ -947,12 +1005,13 @@ impl HistoryPanel {
                     "已通过内置 P2P 直连向「{}」请求屏幕画面（无中转服务器）…",
                     peer.label()
                 );
-                self.collab_status_hint = Some(msg.clone());
+                self.chat_panel = chat::ChatComposerPanel::None;
+                self.chat_status_hint = Some(msg.clone());
                 self.device_status_hint = Some(msg);
             }
             Err(err) => {
                 let msg = format!("发起 P2P 屏幕共享失败：{err:?}");
-                self.collab_status_hint = Some(msg.clone());
+                self.chat_status_hint = Some(msg.clone());
                 self.device_status_hint = Some(msg);
             }
         }
@@ -962,12 +1021,10 @@ impl HistoryPanel {
     fn reload_chat(&mut self, mark_active_read: bool) {
         self.conversations = self.history.list_conversations().unwrap_or_default();
         self.file_shares = self.history.list_file_shares().unwrap_or_default();
-        if let Some(active) = &self.active_conversation_id {
-            if !self.conversations.iter().any(|c| &c.id == active) {
-                self.active_conversation_id = self.conversations.first().map(|c| c.id.clone());
-            }
-        } else {
-            self.active_conversation_id = self.conversations.first().map(|c| c.id.clone());
+        if let Some(active) = &self.active_conversation_id
+            && !self.conversations.iter().any(|c| &c.id == active)
+        {
+            self.active_conversation_id = None;
         }
         if let Some(active_id) = self.active_conversation_id.clone() {
             if mark_active_read {
@@ -983,10 +1040,6 @@ impl HistoryPanel {
         } else {
             self.chat_messages.clear();
         }
-    }
-
-    fn active_shares_count(&self) -> usize {
-        self.file_shares.iter().filter(|s| s.is_active()).count()
     }
 
     fn total_chat_unread(&self) -> i64 {
@@ -1035,15 +1088,11 @@ impl HistoryPanel {
                 self.device_snapshot = load_device_snapshot(&self.history);
                 cx.notify();
             }
-            sync_runtime::SyncNotice::ChatUpdated { conversation_id } => {
-                let viewing_chat = self.active_tab == PanelTab::Chat;
-                if self.active_conversation_id.is_none()
-                    && let Some(conv_id) = conversation_id
-                {
-                    self.active_conversation_id = Some(conv_id);
-                }
-                self.reload_chat(viewing_chat);
-                if viewing_chat {
+            sync_runtime::SyncNotice::ChatUpdated { .. } => {
+                let viewing_chat_room =
+                    self.active_tab == PanelTab::Chat && self.active_conversation_id.is_some();
+                self.reload_chat(viewing_chat_room);
+                if viewing_chat_room {
                     self.chat_scroll_handle.scroll_to_bottom();
                 }
                 cx.notify();
@@ -1056,7 +1105,7 @@ impl HistoryPanel {
                 fps,
             } => {
                 let hint = format!("已建立与「{host_name}」的 P2P 屏幕直连（无中转服务器）");
-                self.collab_status_hint = Some(hint.clone());
+                self.chat_status_hint = Some(hint.clone());
                 self.device_status_hint = Some(hint);
                 screen_window::open(
                     screen_window::ScreenViewerRequest {
@@ -1073,7 +1122,7 @@ impl HistoryPanel {
             }
             sync_runtime::SyncNotice::ScreenShareStopped { session_id } => {
                 screen_window::close(Some(&session_id), cx);
-                self.collab_status_hint = Some("远程屏幕共享已断开".to_string());
+                self.chat_status_hint = Some("远程屏幕共享已断开".to_string());
                 cx.notify();
             }
         }
@@ -2037,35 +2086,27 @@ impl Render for HistoryPanel {
 
         let active_card_body = match self.active_tab {
             PanelTab::Clipboard => self.render_clipboard_card(cx),
-            PanelTab::Chat => chat::render_chat_tab(
-                chat::ChatViewProps {
-                    snapshot: &self.device_snapshot,
-                    conversations: &self.conversations,
-                    active_conversation_id: self.active_conversation_id.as_deref(),
-                    messages: &self.chat_messages,
-                    file_shares: &self.file_shares,
-                    creating_group: self.creating_group,
-                    group_draft_members: &self.group_draft_members,
-                    share_drawer_open: self.share_drawer_open,
-                    share_draft_mode: self.share_draft_mode,
-                    chat_input: &self.chat_input,
-                    group_name_input: &self.group_name_input,
-                    scroll_handle: &self.chat_scroll_handle,
-                    status_hint: self.chat_status_hint.as_deref(),
-                },
-                cx,
-            ),
-            PanelTab::Shares => {
+            PanelTab::Chat => {
                 let kvm_status = crate::collab::kvm_status();
-                tabs::render_shares_tab(
-                    tabs::SharesViewProps {
+                chat::render_chat_tab(
+                    chat::ChatViewProps {
                         snapshot: &self.device_snapshot,
                         settings: &self.settings,
+                        conversations: &self.conversations,
+                        active_conversation_id: self.active_conversation_id.as_deref(),
+                        messages: &self.chat_messages,
                         file_shares: &self.file_shares,
                         share_port: self.history.sync_share_port(),
                         kvm_status: &kvm_status,
-                        collab_hint: self.collab_status_hint.as_deref(),
-                        scroll_handle: &self.shares_scroll_handle,
+                        creating_group: self.creating_group,
+                        group_draft_members: &self.group_draft_members,
+                        chat_panel: self.chat_panel,
+                        share_draft_mode: self.share_draft_mode,
+                        chat_input: &self.chat_input,
+                        group_name_input: &self.group_name_input,
+                        chat_list_scroll_handle: &self.chat_list_scroll_handle,
+                        scroll_handle: &self.chat_scroll_handle,
+                        status_hint: self.chat_status_hint.as_deref(),
                     },
                     cx,
                 )
@@ -2111,7 +2152,7 @@ impl Render for HistoryPanel {
                         self.active_tab,
                         count,
                         self.total_chat_unread(),
-                        self.active_shares_count(),
+                        self.device_snapshot.paired.len(),
                         self.device_snapshot.badge_count(),
                         self.device_snapshot.incoming_pending_count(),
                         cx,
@@ -2198,6 +2239,17 @@ impl Render for HistoryPanel {
                     return;
                 }
                 if key == "escape" {
+                    if this.active_tab == PanelTab::Chat {
+                        if this.chat_panel != chat::ChatComposerPanel::None {
+                            this.chat_panel = chat::ChatComposerPanel::None;
+                            cx.notify();
+                            return;
+                        }
+                        if this.active_conversation_id.is_some() {
+                            this.back_to_chat_list(cx);
+                            return;
+                        }
+                    }
                     if this.mode == PanelMode::Popup {
                         window.remove_window();
                     }

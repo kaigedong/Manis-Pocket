@@ -402,9 +402,16 @@ pub(crate) fn render_devices_tab(
     }
 
     // 2. Local device identity & sync engine status row.
+    let has_active_peer = snapshot.online_count() > 0
+        || snapshot
+            .discovered_unpaired
+            .iter()
+            .any(|peer| peer.is_connected);
     let local_status = if !settings.sync_enabled {
         "同步未开启".to_string()
-    } else if let Some(err) = &snapshot.status.last_error {
+    } else if let Some(err) = &snapshot.status.last_error
+        && !has_active_peer
+    {
         format!("异常 · {err}")
     } else if snapshot.status.listening.is_some() {
         format!(
@@ -1699,6 +1706,7 @@ fn inset_row(
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .justify_center()
                 .size(px(24.0))
@@ -1710,7 +1718,10 @@ fn inset_row(
         .child(
             div()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(72.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .truncate()
                 .text_size(px(13.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(gpui::rgb(INK_PRIMARY))
@@ -1718,17 +1729,22 @@ fn inset_row(
         )
         .child(
             div()
+                .max_w(px(230.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .truncate()
                 .text_size(px(12.0))
                 .text_color(gpui::rgb(INK_SUBTLE))
                 .child(SharedString::from(right_detail.to_string())),
         );
 
     if let Some(level) = bars {
-        row = row.child(signal_bars(level));
+        row = row.child(div().flex_shrink_0().child(signal_bars(level)));
     }
     if show_chevron {
         row = row.child(
             div()
+                .flex_shrink_0()
                 .text_color(gpui::rgb(INK_SUBTLE).opacity(0.75))
                 .child(Icon::new(IconName::ChevronRight).xsmall()),
         );

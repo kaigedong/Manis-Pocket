@@ -166,6 +166,12 @@ fn remember_error(message: &str) {
     }
 }
 
+fn clear_error() {
+    if let Ok(mut status) = STATUS.lock() {
+        status.last_error = None;
+    }
+}
+
 /// What mDNS has reported since launch. Replaced wholesale on every update so the
 /// UI always sees a consistent snapshot.
 static DISCOVERED: Mutex<Vec<DiscoveredPeer>> = Mutex::new(Vec::new());
@@ -381,6 +387,10 @@ impl ClipboardObserver for AppObserver {
             addresses.join(",")
         );
         let lan_host = extract_preferred_lan_ipv4(&addresses);
+        if is_connected {
+            // A live connection supersedes any earlier transient dial error.
+            clear_error();
+        }
         remember_discovered(DiscoveredPeer {
             peer_id,
             display_name,

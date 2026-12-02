@@ -696,18 +696,23 @@ impl NetworkManager {
                 });
             }
             SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
-                if let Some(peer) = peer_id
-                    && !self.swarm.is_connected(&peer)
-                    && !self.manually_disconnected.contains(&peer)
-                    && self.dial_next_interface(peer)
-                {
-                    log::debug!(
-                        "Interface probe failed for {peer} ({error:?}); rolling over to next NIC"
-                    );
-                    return;
+                if let Some(peer) = peer_id {
+                    if self.swarm.is_connected(&peer) {
+                        log::debug!(
+                            "Ignoring secondary dial error for already-connected peer {peer}: {error:?}"
+                        );
+                        return;
+                    }
+                    if !self.manually_disconnected.contains(&peer) && self.dial_next_interface(peer)
+                    {
+                        log::debug!(
+                            "Interface probe failed for {peer} ({error:?}); rolling over to next NIC"
+                        );
+                        return;
+                    }
                 }
-                log::error!("Outgoing connection error: {peer_id:?} ({error:?})");
-                self.emit_error(ErrorCode::Network, format!("Connection failed: {error:?}"));
+                log::warn!("Outgoing connection error: {peer_id:?} ({error:?})");
+                self.emit_error(ErrorCode::Network, summarize_dial_error(&error));
             }
             SwarmEvent::IncomingConnectionError { error, .. } => {
                 log::error!("Incoming connection error: {error:?}");
@@ -2316,6 +2321,25 @@ fn parse_transport_addr(raw: &str) -> Option<Multiaddr> {
         None
     } else {
         Some(stripped)
+    }
+}
+
+/// Converts a verbose libp2p [`libp2p::swarm::DialError`] into a short,
+/// user-readable summary instead of dumping nested Rust `Debug` trees into UI.
+fn summarize_dial_error(error: &libp2p::swarm::DialError) -> String {
+    let raw = format!("{error:?}");
+    if raw.contains("ConnectionRefused") {
+        "对端未就绪（连接被拒绝）".to_string()
+    } else if raw.contains("TimedOut") {
+        "连接超时，请检查局域网或防火墙".to_string()
+    } else if raw.contains("WrongPeerId") {
+        "对端设备标识不匹配".to_string()
+    } else if raw.contains("LocalPeerId") {
+        "跳过本机地址".to_string()
+    } else if raw.contains("NoAddresses") {
+        "未找到可用网络地址".to_string()
+    } else {
+        "连接对端失败".to_string()
     }
 }
 

@@ -346,10 +346,62 @@ pub fn paste_permission() -> bool {
     }
 }
 
+/// Registers Manis Pocket in macOS Accessibility (`TCC`) and triggers the
+/// system authorization dialog when permission has not yet been granted.
+///
+/// Calling `AXIsProcessTrusted()` alone never adds an app to
+/// `System Settings → Privacy & Security → Accessibility`; passing
+/// `kAXTrustedCheckOptionPrompt = true` ensures the app appears in that list
+/// immediately so the user only needs to toggle the switch.
+#[cfg(target_os = "macos")]
+pub fn prompt_accessibility_permission() -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [kCFBooleanTrue];
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+            (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
+        );
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        if !dict.is_null() {
+            CFRelease(dict);
+        }
+        trusted
+    }
+}
+
 /// Opens the system pane where the permission is granted.
 pub fn open_paste_permission_settings() -> bool {
     #[cfg(target_os = "macos")]
     {
+        let _ = prompt_accessibility_permission();
         let target =
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
         std::process::Command::new("open")

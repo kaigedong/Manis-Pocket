@@ -216,7 +216,12 @@ pub(crate) fn status() -> KvmRuntimeStatus {
     if let Ok(guard) = ENGINE.lock()
         && let Some(ref eng) = *guard
     {
-        let err = eng.last_error.lock().ok().and_then(|e| e.clone());
+        let err = eng
+            .last_error
+            .lock()
+            .ok()
+            .and_then(|e| e.clone())
+            .or_else(platform_preflight_warning);
         return KvmRuntimeStatus {
             running: !eng.stop_flag.load(Ordering::Relaxed),
             port: eng.port,
@@ -248,9 +253,12 @@ pub(crate) fn start(port: u16, entries: &[KvmPeerEntry]) -> Result<KvmRuntimeSta
         .try_clone()
         .map_err(|err| format!("克隆 KVM 套接字失败：{err}"))?;
 
-    let backend_warning = platform_preflight_warning();
+    #[cfg(target_os = "macos")]
+    if !macos::is_accessibility_trusted() {
+        let _ = crate::clipboard::prompt_accessibility_permission();
+    }
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let last_error = Arc::new(Mutex::new(backend_warning));
+    let last_error = Arc::new(Mutex::new(None));
 
     // Receiver thread: accepts input frames exclusively from paired SelfDevice IPs.
     let rx_stop = stop_flag.clone();

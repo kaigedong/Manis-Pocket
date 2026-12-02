@@ -1110,14 +1110,32 @@ fn render_kvm_section(
         );
 
     if let Some(err) = &kvm_status.last_error {
-        box_el = box_el.child(
-            div()
-                .px_3p5()
-                .pb_2()
-                .text_size(px(11.0))
-                .text_color(gpui::rgb(0xD97706))
-                .child(SharedString::from(err.clone())),
-        );
+        let mut warn_row = h_flex()
+            .w_full()
+            .px_3p5()
+            .pb_2()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.0))
+                    .text_color(gpui::rgb(0xD97706))
+                    .child(SharedString::from(err.clone())),
+            );
+        if cfg!(target_os = "macos") && !crate::clipboard::paste_permission() {
+            warn_row = warn_row.child(share_row_btn(
+                "collab-kvm-open-accessibility".to_string(),
+                "前往授权",
+                true,
+                |_, _, _| {
+                    let _ = crate::clipboard::open_paste_permission_settings();
+                },
+            ));
+        }
+        box_el = box_el.child(warn_row);
     }
 
     if self_peers.is_empty() {

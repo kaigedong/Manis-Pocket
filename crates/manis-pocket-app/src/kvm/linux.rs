@@ -84,7 +84,7 @@ pub(crate) fn platform_preflight_warning() -> Option<String> {
 
 pub(crate) enum PlatformInjector {
     Wayland(Box<WaylandInjector>),
-    XTest(XTestInjector),
+    XTest(Box<XTestInjector>),
     Uinput(UinputInjector),
 }
 
@@ -101,7 +101,7 @@ impl PlatformInjector {
 
         if std::env::var_os("DISPLAY").is_some() {
             match XTestInjector::new() {
-                Ok(xt) => return Ok(Self::XTest(xt)),
+                Ok(xt) => return Ok(Self::XTest(Box::new(xt))),
                 Err(err) => errors.push(format!("X11 XTest: {err}")),
             }
         }

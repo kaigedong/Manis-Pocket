@@ -38,7 +38,7 @@ import java.net.URL
  *
  * Fetches JPEG frames directly from the remote host's embedded HTTP endpoint
  * (`/screen/<session_id>/<token>/frame.jpg`) with automatic multi-NIC failover
- * (e.g., LAN `192.168.*` -> ZeroTier `10.147.*`) and zero intermediate servers.
+ * (e.g., LAN `192.168.*` -> overlay VPN `10.*`) and zero intermediate servers.
  */
 @Composable
 fun ScreenViewerDialog(

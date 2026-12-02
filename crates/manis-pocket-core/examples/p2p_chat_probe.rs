@@ -1,15 +1,15 @@
 //! Headless P2P E2E probe exercising `HistoryManager` + `SyncEngine` across
-//! two real machines (e.g. macOS <-> Omarchy2) using isolated `/tmp` databases.
+//! two real machines (e.g. macOS <-> Linux) using isolated `/tmp` databases.
 //!
 //! Usage:
-//!   # On receiver (Omarchy2):
+//!   # On receiver (Linux):
 //!   MANIS_POCKET_SYNC_PORT=39774 cargo run -p manis-pocket-core --example p2p_chat_probe -- \
-//!     listen --db /tmp/manis-e2e/rx.db --name Omarchy2 --expect-file payload-26m.bin
+//!     listen --db /tmp/manis-e2e/rx.db --name LinuxDesktop --expect-file payload-26m.bin
 //!
 //!   # On sender (Mac):
 //!   MANIS_POCKET_SYNC_PORT=39775 cargo run -p manis-pocket-core --example p2p_chat_probe -- \
 //!     send --db /tmp/manis-e2e/tx.db --name MacBook \
-//!     --dial /ip4/192.168.3.12/tcp/39774 --peer <RECEIVER_PEER_ID> --file /tmp/manis-e2e/payload-26m.bin
+//!     --dial /ip4/192.168.1.10/tcp/39774 --peer <RECEIVER_PEER_ID> --file /tmp/manis-e2e/payload-26m.bin
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -347,10 +347,14 @@ fn run_send(
 
     // Create a group conversation and send text + 26 MiB file copy.
     let group = history
-        .create_group_conversation("Mac-Omarchy2 联调群", vec![remote_peer])
+        .create_group_conversation("Mac-Linux 联调群", vec![remote_peer])
         .expect("create group");
     let text_msg = history
-        .send_chat_text(&group.id, name, "你好 Omarchy2，来自 MacBook 的 P2P 消息！")
+        .send_chat_text(
+            &group.id,
+            name,
+            "你好 LinuxDesktop，来自 MacBook 的 P2P 消息！",
+        )
         .expect("send text");
     let file_msg = history
         .send_chat_file(&group.id, name, &file_path)
@@ -455,9 +459,9 @@ fn run_share_listen(history: &Arc<HistoryManager>, args: &[String], timeout: Dur
         "PROPFIND body missing expected entries: {prop_text}"
     );
 
-    // 4) WebDAV PUT new file into RW directory share -> lands on Mac disk!
-    let put_url = format!("{rw_url}from-omarchy2.txt");
-    let payload = b"written-over-lan-webdav-from-omarchy2";
+    // 4) WebDAV PUT new file into RW directory share -> lands on host disk!
+    let put_url = format!("{rw_url}from-peer.txt");
+    let payload = b"written-over-lan-webdav-from-peer";
     let (put_rw_status, put_rw_head, _) = http_request("PUT", &put_url, &[], payload);
     assert!(
         put_rw_status == 201 || put_rw_status == 204,
@@ -537,7 +541,7 @@ fn run_share_host(
     std::thread::sleep(Duration::from_millis(600));
 
     let dm = history
-        .ensure_dm_conversation(&remote_peer, "Omarchy2")
+        .ensure_dm_conversation(&remote_peer, "LinuxDesktop")
         .expect("create DM");
     let (ro_share, _) = history
         .share_path_in_conversation(&dm.id, name, &ro_file, ShareAccessMode::ReadOnly, None)
@@ -556,14 +560,14 @@ fn run_share_host(
     );
     let _ = std::io::stdout().flush();
 
-    // Wait for Omarchy2 to write `from-omarchy2.txt` via WebDAV PUT into our RW shared directory.
-    let expected_written = rw_dir.join("from-omarchy2.txt");
-    let expected_content = "written-over-lan-webdav-from-omarchy2";
+    // Wait for peer to write `from-peer.txt` via WebDAV PUT into our RW shared directory.
+    let expected_written = rw_dir.join("from-peer.txt");
+    let expected_content = "written-over-lan-webdav-from-peer";
     let wait_deadline = Instant::now() + timeout;
     loop {
         assert!(
             Instant::now() < wait_deadline,
-            "SHARE_HOST_TIMEOUT waiting for WebDAV PUT from Omarchy2"
+            "SHARE_HOST_TIMEOUT waiting for WebDAV PUT from peer"
         );
         if let Ok(content) = std::fs::read_to_string(&expected_written)
             && content == expected_content
@@ -581,7 +585,7 @@ fn run_share_host(
     println!("HOST_REVOKED_RO share_id={}", ro_share.id);
     let _ = std::io::stdout().flush();
 
-    // Keep embedded ShareServer alive briefly so Omarchy2 can verify 410 Gone.
+    // Keep embedded ShareServer alive briefly so peer can verify 410 Gone.
     std::thread::sleep(Duration::from_secs(4));
     let _ = history.stop_sync();
 }

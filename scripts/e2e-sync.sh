@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# End-to-end sync check between this Mac and Omarchy2.
+# End-to-end sync check between macOS and a remote Linux host.
 #
 # Both sides run the same GPUI binary against throwaway databases on a port of
 # their own (the production app owns 31774). The script proves, in order:
 #   discovery -> pairing (PIN) -> persistence -> clipboard propagation
+#
+# Usage:
+#   LINUX_HOST=my-linux MAC_IP=192.168.1.10 LINUX_IP=192.168.1.20 scripts/e2e-sync.sh
 #
 # It is deliberately step-by-step with timeouts: mDNS and pairing are
 # asynchronous, and a silent hang hides which step broke.
 set -uo pipefail
 
 PORT="${PORT:-31950}"
-LINUX_HOST="${LINUX_HOST:-Omarchy2}"
-MAC_IP="${MAC_IP:-192.168.3.101}"
-LINUX_IP="${LINUX_IP:-192.168.3.12}"
+LINUX_HOST="${LINUX_HOST:?Set LINUX_HOST to your SSH host alias}"
+MAC_IP="${MAC_IP:?Set MAC_IP to this Mac's LAN IPv4 address}"
+LINUX_IP="${LINUX_IP:?Set LINUX_IP to the Linux host's LAN IPv4 address}"
 MAC_LOG=/tmp/e2e/mac.log
 LINUX_LOG=/tmp/e2e/linux.log
 MAC_DB=/tmp/e2e/mac.db

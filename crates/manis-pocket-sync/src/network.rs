@@ -2507,7 +2507,7 @@ mod tests {
                 }));
         }
         let state_b: SharedState = Arc::new(Mutex::new(
-            crate::state::SyncState::new("Omarchy2", "dev-b").unwrap(),
+            crate::state::SyncState::new("LinuxDesktop", "dev-b").unwrap(),
         ));
         {
             let sink = events_b.clone();
@@ -2779,15 +2779,15 @@ mod tests {
     #[test]
     fn multi_nic_route_book_prioritizes_active_lan_zerotier_and_prunes_stale() {
         assert_eq!(
-            parse_host_port_to_multiaddr("10.147.20.140"),
-            format!("/ip4/10.147.20.140/tcp/{LISTEN_PORT}")
+            parse_host_port_to_multiaddr("10.0.0.10"),
+            format!("/ip4/10.0.0.10/tcp/{LISTEN_PORT}")
         );
-        let zt: Multiaddr = "/ip4/10.147.20.140/tcp/31774".parse().unwrap();
-        let lan: Multiaddr = "/ip4/192.168.3.12/tcp/31774".parse().unwrap();
+        let zt: Multiaddr = "/ip4/10.0.0.10/tcp/31774".parse().unwrap();
+        let lan: Multiaddr = "/ip4/192.168.1.10/tcp/31774".parse().unwrap();
         let dead_old: Multiaddr = "/ip4/192.168.99.99/tcp/31774".parse().unwrap();
         let lo: Multiaddr = "/ip4/127.0.0.1/tcp/31774".parse().unwrap();
 
-        // Without active route: LAN (192.168.*) comes ahead of ZeroTier (10.*), loopback dropped.
+        // Without active route: LAN (192.168.*) comes ahead of overlay VPN (10.*), loopback dropped.
         let ordered = merge_peer_multiaddrs(
             None,
             std::slice::from_ref(&dead_old),
@@ -2798,7 +2798,7 @@ mod tests {
         assert!(ordered.contains(&zt));
         assert!(!ordered.iter().any(|a| a.to_string().contains("127.0.0.1")));
 
-        // Once ZeroTier connects and Identify refreshes listen_addrs, ZeroTier is promoted first
+        // Once overlay VPN connects and Identify refreshes listen_addrs, it is promoted first
         // and the dead stale 192.168.99.99 NIC is pruned!
         let refreshed = merge_peer_multiaddrs(
             Some(&zt),
@@ -2818,7 +2818,7 @@ mod tests {
             crate::state::SyncState::new("MacBook", "mac-fn").unwrap(),
         ));
         let state_b: SharedState = Arc::new(std::sync::Mutex::new(
-            crate::state::SyncState::new("Omarchy2", "oma-fn").unwrap(),
+            crate::state::SyncState::new("LinuxDesktop", "linux-fn").unwrap(),
         ));
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
@@ -2959,8 +2959,8 @@ mod tests {
         let fresh: Vec<Multiaddr> = [
             "/ip4/198.18.0.1/tcp/31774",
             "/ip4/198.19.255.254/tcp/31774",
-            "/ip4/10.147.20.140/tcp/31774",
-            "/ip4/192.168.3.12/tcp/31774",
+            "/ip4/10.0.0.10/tcp/31774",
+            "/ip4/192.168.1.10/tcp/31774",
             "/ip4/127.0.0.1/tcp/31774",
         ]
         .iter()
@@ -2971,8 +2971,8 @@ mod tests {
         assert_eq!(
             texts,
             vec![
-                "/ip4/192.168.3.12/tcp/31774".to_string(),
-                "/ip4/10.147.20.140/tcp/31774".to_string(),
+                "/ip4/192.168.1.10/tcp/31774".to_string(),
+                "/ip4/10.0.0.10/tcp/31774".to_string(),
             ]
         );
     }

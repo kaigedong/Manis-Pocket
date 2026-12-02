@@ -1791,7 +1791,7 @@ mod tests {
             size_bytes: 0,
             access_mode: ShareAccessMode::ReadOnly,
             protocol: "http_webdav".into(),
-            urls: vec!["http://192.168.3.101:39001/s/shr%3Atest-1/tok/".into()],
+            urls: vec!["http://192.168.1.10:39001/s/shr%3Atest-1/tok/".into()],
             token: "tok".into(),
             created_at: 5000,
             expires_at: None,

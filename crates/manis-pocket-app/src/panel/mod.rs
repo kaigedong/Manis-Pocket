@@ -166,7 +166,7 @@ impl HistoryPanel {
         });
         let add_peer_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(SharedString::from(
-                "输入对端 IP（如 192.168.3.12 或 10.147.20.140）",
+                "输入对端 IP（如 192.168.1.10 或 10.0.0.10）",
             ))
         });
         let suppress_popup_blur = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -508,7 +508,7 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    /// Dials a manually entered IP / IP:port / multiaddr (e.g. ZeroTier `10.147.20.140`) to add a device.
+    /// Dials a manually entered IP / IP:port / multiaddr (e.g. `10.0.0.10`) to add a device.
     pub(crate) fn submit_add_peer_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.add_peer_input.read(cx).value().trim().to_string();
         if raw.is_empty() {

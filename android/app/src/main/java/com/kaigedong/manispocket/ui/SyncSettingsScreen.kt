@@ -203,7 +203,7 @@ fun SyncSettingsScreen(
                     OutlinedTextField(
                         value = manualAddress,
                         onValueChange = { manualAddress = it },
-                        placeholder = { Text("如 192.168.3.12 或 10.147.20.140") },
+                        placeholder = { Text("如 192.168.1.10 或 10.0.0.10") },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                         enabled = syncEnabled,

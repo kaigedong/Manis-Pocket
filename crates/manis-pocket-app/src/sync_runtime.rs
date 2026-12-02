@@ -639,7 +639,7 @@ mod tests {
             peer_id: peer_id.into(),
             display_name: String::new(),
             is_connected: false,
-            lan_host: Some("192.168.3.12".into()),
+            lan_host: Some("192.168.1.10".into()),
         });
         remember_discovered(DiscoveredPeer {
             peer_id: peer_id.into(),
@@ -654,15 +654,15 @@ mod tests {
         assert_eq!(listed.len(), 1, "mDNS reports a peer repeatedly");
         assert_eq!(listed[0].display_name, "Pixel");
         assert!(listed[0].is_connected);
-        assert_eq!(listed[0].lan_host.as_deref(), Some("192.168.3.12"));
+        assert_eq!(listed[0].lan_host.as_deref(), Some("192.168.1.10"));
 
         assert_eq!(
             extract_preferred_lan_ipv4(&[
                 "/ip4/127.0.0.1/tcp/31774".into(),
-                "/ip4/10.147.20.140/tcp/31774".into(),
-                "/ip4/192.168.3.12/tcp/31774".into(),
+                "/ip4/10.0.0.10/tcp/31774".into(),
+                "/ip4/192.168.1.10/tcp/31774".into(),
             ]),
-            Some("192.168.3.12".into())
+            Some("192.168.1.10".into())
         );
 
         forget_discovered(peer_id);
@@ -698,19 +698,19 @@ mod tests {
         );
 
         // LAN IPv4 beats 0.0.0.0 / 127.0.0.1 and is never overwritten by proxy Fake-IP TUN (198.18.0.1).
-        remember_listening("/ip4/192.168.3.101/tcp/31774");
+        remember_listening("/ip4/192.168.1.20/tcp/31774");
         remember_listening("/ip4/198.18.0.1/tcp/31774");
         remember_listening("/ip4/127.0.0.1/tcp/31774");
         assert_eq!(
             status().listening.as_deref(),
-            Some("/ip4/192.168.3.101/tcp/31774")
+            Some("/ip4/192.168.1.20/tcp/31774")
         );
         assert_eq!(
             extract_preferred_lan_ipv4(&[
                 "/ip4/198.18.0.1/tcp/31774".into(),
-                "/ip4/10.147.20.140/tcp/31774".into(),
+                "/ip4/10.0.0.10/tcp/31774".into(),
             ]),
-            Some("10.147.20.140".into())
+            Some("10.0.0.10".into())
         );
     }
 

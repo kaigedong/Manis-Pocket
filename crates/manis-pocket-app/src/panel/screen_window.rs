@@ -6,7 +6,7 @@
 //!    runs directly over the authenticated Ed25519 libp2p connection.
 //! 2. Frames stream directly from the remote host's embedded HTTP server
 //!    (`/screen/<session_id>/<token>/frame.jpg`), automatically failing over
-//!    across all advertised host interfaces (e.g. LAN `192.168.*`, ZeroTier `10.147.*`).
+//!    across all advertised host interfaces (e.g. LAN `192.168.*`, overlay VPN `10.*`).
 //! 3. Closing the window or clicking "断开屏幕" revokes the host's token immediately.
 
 use std::sync::Arc;
@@ -543,12 +543,12 @@ mod tests {
     #[test]
     fn extracts_direct_host_from_screen_url() {
         assert_eq!(
-            extract_url_host("http://192.168.3.12:31776/screen/scr:1/tok/frame.jpg").as_deref(),
-            Some("192.168.3.12")
+            extract_url_host("http://192.168.1.10:31776/screen/scr:1/tok/frame.jpg").as_deref(),
+            Some("192.168.1.10")
         );
         assert_eq!(
-            extract_url_host("http://10.147.20.140:31776/screen/scr:1/tok/frame.jpg").as_deref(),
-            Some("10.147.20.140")
+            extract_url_host("http://10.0.0.10:31776/screen/scr:1/tok/frame.jpg").as_deref(),
+            Some("10.0.0.10")
         );
     }
 }

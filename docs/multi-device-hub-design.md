@@ -180,7 +180,7 @@ sequenceDiagram
 | **`Deskflow` / `Input Leap`** | C++ / GPLv2 | macOS、Linux、Windows | 老牌 Synergy 生态，稳定性高，但体量重、Wayland 适配复杂度高于 `lan-mouse`。 |
 
 **在 Manis Pocket 中的体验**：
-- 在「共享」Tab 提供简洁的**多屏相对位置拖拽图**（例如把 `Omarchy2` 拖到 `MacBook` 的左侧或右侧）和总开关；
+- 在「共享」Tab 提供简洁的**多屏相对位置拖拽图**（例如把 `Linux` 拖到 `MacBook` 的左侧或右侧）和总开关；
 - 启用后，鼠标滑过屏幕边缘即可无缝切到另一台终端，并自动联动 Manis Pocket 自身的剪贴板同步。
 
 ### 5.3 屏幕共享（Screen Sharing / Remote Display）候选对比

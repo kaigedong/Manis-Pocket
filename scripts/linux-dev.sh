@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Sync the Rust workspace to Omarchy2 and build/run it there.
+# Sync the Rust workspace to a remote Linux host and build/run it there.
 #
 # The GPUI Linux backend needs system libraries and a display server, so the
 # Linux build cannot be cross-compiled from macOS. This is the loop we use:
 # edit locally, sync the sources, build and optionally launch on the Linux box.
 #
 # Usage:
-#   scripts/linux-dev.sh build          # build only
-#   scripts/linux-dev.sh run [seconds]  # build, launch on the desktop, stop
-#   scripts/linux-dev.sh check          # cargo check, faster than build
+#   MANIS_POCKET_LINUX_HOST=my-linux scripts/linux-dev.sh build
+#   MANIS_POCKET_LINUX_HOST=my-linux scripts/linux-dev.sh run [seconds]
+#   MANIS_POCKET_LINUX_HOST=my-linux scripts/linux-dev.sh check
 set -euo pipefail
 
-HOST="${MANIS_POCKET_LINUX_HOST:-Omarchy2}"
+HOST="${MANIS_POCKET_LINUX_HOST:?Set MANIS_POCKET_LINUX_HOST to your SSH host alias}"
 REMOTE_DIR="${MANIS_POCKET_LINUX_DIR:-manis-pocket-build}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 

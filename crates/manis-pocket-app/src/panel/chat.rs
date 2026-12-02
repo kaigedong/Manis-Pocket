@@ -1518,8 +1518,8 @@ mod tests {
     #[test]
     fn converts_http_urls_to_dav_scheme_for_gvfs() {
         assert_eq!(
-            http_to_dav_url("http://192.168.3.101:39001/s/id/tok/"),
-            "dav://192.168.3.101:39001/s/id/tok/"
+            http_to_dav_url("http://192.168.1.10:39001/s/id/tok/"),
+            "dav://192.168.1.10:39001/s/id/tok/"
         );
         assert_eq!(
             http_to_dav_url("https://host/s/id/tok/"),

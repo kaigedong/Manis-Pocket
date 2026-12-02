@@ -1964,16 +1964,16 @@ mod tests {
     #[test]
     fn trust_tier_and_chat_conversations_persist_cleanly() {
         let mgr = HistoryManager::new(":memory:".to_string()).unwrap();
-        mgr.save_paired_peer("peer-omarchy".into(), "Omarchy2".into(), false);
+        mgr.save_paired_peer("peer-linux".into(), "LinuxDesktop".into(), false);
         assert_eq!(
-            mgr.get_peer_trust_tier("peer-omarchy").unwrap(),
+            mgr.get_peer_trust_tier("peer-linux").unwrap(),
             TrustTier::SelfDevice
         );
 
-        mgr.set_peer_trust_tier("peer-omarchy", TrustTier::Friend)
+        mgr.set_peer_trust_tier("peer-linux", TrustTier::Friend)
             .unwrap();
         assert_eq!(
-            mgr.get_peer_trust_tier("peer-omarchy").unwrap(),
+            mgr.get_peer_trust_tier("peer-linux").unwrap(),
             TrustTier::Friend
         );
 
@@ -1983,16 +1983,16 @@ mod tests {
         assert_eq!(parsed["trustTier"], "friend");
 
         let dm = mgr
-            .ensure_dm_conversation("peer-omarchy", "Omarchy2")
+            .ensure_dm_conversation("peer-linux", "LinuxDesktop")
             .unwrap();
         assert_eq!(dm.kind, ConversationKind::Direct);
         let dm_again = mgr
-            .ensure_dm_conversation("peer-omarchy", "Omarchy2")
+            .ensure_dm_conversation("peer-linux", "LinuxDesktop")
             .unwrap();
         assert_eq!(dm.id, dm_again.id);
 
         let sent = mgr
-            .send_chat_text(&dm.id, "MacBook", "你好 Omarchy2")
+            .send_chat_text(&dm.id, "MacBook", "你好 LinuxDesktop")
             .unwrap();
         assert_eq!(sent.kind, MessageKind::Text);
         assert_eq!(sent.delivery_state, "pending");
@@ -2009,21 +2009,17 @@ mod tests {
 
         let msgs = mgr.list_chat_messages(&dm.id, 50).unwrap();
         assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].body, "你好 Omarchy2");
+        assert_eq!(msgs[0].body, "你好 LinuxDesktop");
         assert_eq!(msgs[1].file_name.as_deref(), Some("clip.bin"));
 
         let grp = mgr
             .create_group_conversation(
                 "联调群",
-                vec![
-                    "peer-omarchy".into(),
-                    "peer-mini".into(),
-                    "peer-omarchy".into(),
-                ],
+                vec!["peer-linux".into(), "peer-mini".into(), "peer-linux".into()],
             )
             .unwrap();
         assert_eq!(grp.kind, ConversationKind::Group);
-        assert_eq!(grp.member_peer_ids, vec!["peer-omarchy", "peer-mini"]);
+        assert_eq!(grp.member_peer_ids, vec!["peer-linux", "peer-mini"]);
 
         let convs = mgr.list_conversations().unwrap();
         assert_eq!(convs.len(), 2);

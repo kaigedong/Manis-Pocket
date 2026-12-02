@@ -123,7 +123,7 @@ impl PairedPeer {
     }
 }
 
-/// Extracts an IPv4 or IPv6 host string from a libp2p multiaddr such as `/ip4/192.168.3.12/tcp/31774`.
+/// Extracts an IPv4 or IPv6 host string from a libp2p multiaddr such as `/ip4/192.168.1.10/tcp/31774`.
 pub(crate) fn extract_ip_from_multiaddr(addr: &str) -> Option<String> {
     let mut parts = addr.split('/').filter(|s| !s.is_empty());
     while let Some(seg) = parts.next() {
@@ -177,13 +177,13 @@ mod tests {
     #[test]
     fn multi_nic_routes_and_auto_connect_round_trip() {
         let peer = PairedPeer::from_json(
-            r#"{"peerId":"12D3KooWMultiNic","displayName":"Omarchy2","isAdmin":false,"isOnline":true,"trustTier":"self_device","lastGoodAddr":"/ip4/192.168.3.12/tcp/31774","addresses":["/ip4/192.168.3.12/tcp/31774","/ip4/10.147.20.140/tcp/31774"],"autoConnect":false}"#,
+            r#"{"peerId":"12D3KooWMultiNic","displayName":"LinuxDesktop","isAdmin":false,"isOnline":true,"trustTier":"self_device","lastGoodAddr":"/ip4/192.168.1.10/tcp/31774","addresses":["/ip4/192.168.1.10/tcp/31774","/ip4/10.0.0.10/tcp/31774"],"autoConnect":false}"#,
         )
         .expect("parse multi-nic");
         assert!(!peer.auto_connect);
-        assert_eq!(peer.preferred_host().as_deref(), Some("192.168.3.12"));
-        assert_eq!(peer.known_hosts(), vec!["192.168.3.12", "10.147.20.140"]);
-        assert_eq!(peer.detail(), "已连接 · 192.168.3.12 (+1 网卡)");
+        assert_eq!(peer.preferred_host().as_deref(), Some("192.168.1.10"));
+        assert_eq!(peer.known_hosts(), vec!["192.168.1.10", "10.0.0.10"]);
+        assert_eq!(peer.detail(), "已连接 · 192.168.1.10 (+1 网卡)");
     }
 
     #[test]

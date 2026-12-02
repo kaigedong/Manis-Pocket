@@ -531,14 +531,14 @@ mod tests {
     fn lan_mouse_config_includes_only_enabled_self_devices_with_hosts() {
         let entries = vec![
             KvmPeerEntry {
-                display_name: "Omarchy2".into(),
-                host: Some("192.168.3.12".into()),
+                display_name: "LinuxDesktop".into(),
+                host: Some("192.168.1.10".into()),
                 edge: KvmEdge::Right,
                 is_self_device: true,
             },
             KvmPeerEntry {
                 display_name: "Friend Laptop".into(),
-                host: Some("192.168.3.88".into()),
+                host: Some("192.168.1.20".into()),
                 edge: KvmEdge::Left,
                 // Friend peers MUST NEVER be granted KVM control!
                 is_self_device: false,
@@ -551,7 +551,7 @@ mod tests {
             },
             KvmPeerEntry {
                 display_name: "Disabled Mac".into(),
-                host: Some("192.168.3.50".into()),
+                host: Some("192.168.1.30".into()),
                 edge: KvmEdge::Disabled,
                 is_self_device: true,
             },
@@ -562,13 +562,13 @@ mod tests {
         assert!(toml.contains("port = 4242"));
         assert!(toml.contains("KeyLeftCtrl"));
         assert!(toml.contains("[right]"));
-        assert!(toml.contains("hostname = \"192.168.3.12\""));
+        assert!(toml.contains("hostname = \"192.168.1.10\""));
         assert!(
-            !toml.contains("192.168.3.88"),
+            !toml.contains("192.168.1.20"),
             "Friend peer leaked into KVM config"
         );
         assert!(
-            !toml.contains("192.168.3.50"),
+            !toml.contains("192.168.1.30"),
             "Disabled peer leaked into KVM config"
         );
     }

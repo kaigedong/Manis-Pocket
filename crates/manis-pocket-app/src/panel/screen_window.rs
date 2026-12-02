@@ -1,14 +1,16 @@
-//! Serverless direct P2P screen-sharing viewer window.
+//! WebRTC 60 FPS P2P screen-sharing viewer window (with legacy HTTP fallback).
 //!
-//! Unlike relay-based remote desktop architectures, Manis Pocket never uses a
-//! central rendezvous or signaling server:
-//! 1. Signaling (`ScreenShareRequest` / `ScreenShareOffer` / `ScreenShareStop`)
-//!    runs directly over the authenticated Ed25519 libp2p connection.
-//! 2. Frames stream directly from the remote host's embedded HTTP server
-//!    (`/screen/<session_id>/<token>/frame.jpg`), automatically failing over
-//!    across all advertised host interfaces (e.g. LAN `192.168.*`, overlay VPN `10.*`).
-//! 3. Closing the window or clicking "断开屏幕" revokes the host's token immediately.
+//! Signaling (`ScreenShareRequest` / `ScreenShareOffer` / `ScreenShareSignal` /
+//! `ScreenShareStop`) runs over the authenticated Ed25519 libp2p connection:
+//! 1. Desktop hosts immediately negotiate a WebRTC H.264 stream (LAN `host` direct
+//!    with zero relay server, or optional STUN/TURN when configured in Settings).
+//! 2. Decoded frames arrive already converted to GPUI's native `BGRA` byte order
+//!    via SIMD `yuvutils-rs`, and every replaced `RenderImage` is explicitly
+//!    dropped from GPUI's GPU sprite atlas (`cx.drop_image`) to prevent VRAM leaks.
+//! 3. If a remote peer is an older build without WebRTC support, the viewer
+//!    automatically falls back to the direct HTTP JPEG endpoint after a short grace period.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -27,13 +29,17 @@ use gpui_kit::{
 };
 use manis_pocket_core::history::HistoryManager;
 
+use crate::settings::Settings;
+use crate::webrtc_screen::{ScreenShareIceConfig, ViewerEvent};
+
 const MAX_FRAME_BYTES: u64 = 12 * 1024 * 1024;
 const VIEWPORT_BG: u32 = 0x111215;
 const TOOLBAR_BG: u32 = 0x1B1D22;
 const ONLINE_GREEN: u32 = 0x22C55E;
 const DANGER_RED: u32 = 0xEF4444;
+const LEGACY_FALLBACK_GRACE: Duration = Duration::from_secs(4);
 
-/// Parameters for opening a direct P2P screen viewer window.
+/// Parameters for opening a P2P screen viewer window.
 pub(crate) struct ScreenViewerRequest {
     pub peer_id: String,
     pub session_id: String,
@@ -77,36 +83,96 @@ pub(crate) fn close(session_id: Option<&str>, cx: &mut App) {
     }
     if let Some(active) = cx.global_mut::<ScreenViewerState>().active.take() {
         active.stop_flag.store(true, Ordering::Relaxed);
+        crate::webrtc_screen::stop_viewer(&active.session_id);
         let _ = active.handle.update(cx, |_, window, _| {
             window.remove_window();
         });
     }
 }
 
-/// Opens (or replaces) the serverless P2P live screen viewer window.
+/// Opens (or replaces) the WebRTC live screen viewer window.
 pub(crate) fn open(request: ScreenViewerRequest, cx: &mut App) {
     ensure_state(cx);
     close(None, cx);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let paused_flag = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::unbounded::<StreamEvent>();
+    let webrtc_active = Arc::new(AtomicBool::new(false));
 
-    spawn_frame_fetcher(
-        request.urls.clone(),
-        request.fps.clamp(1, 15),
-        stop_flag.clone(),
+    let (webrtc_tx, mut webrtc_rx) = mpsc::unbounded::<ViewerEvent>();
+    let (ui_tx, ui_rx) = mpsc::unbounded::<StreamEvent>();
+
+    let settings = Settings::load(&crate::storage_path());
+    let ice_config = ScreenShareIceConfig::load(&settings);
+
+    crate::webrtc_screen::start_viewer_session(
+        request.history.clone(),
+        request.peer_id.clone(),
+        request.session_id.clone(),
+        ice_config.clone(),
         paused_flag.clone(),
-        tx,
+        webrtc_tx,
     );
+
+    // Bridge WebRTC events into the unified `StreamEvent` channel and mark WebRTC active
+    // on the first decoded video frame so the legacy HTTP fallback stays dormant.
+    {
+        let ui_tx_bridge = ui_tx.clone();
+        let webrtc_active_bridge = webrtc_active.clone();
+        cx.background_spawn(async move {
+            while let Some(ev) = webrtc_rx.next().await {
+                let mapped = match ev {
+                    ViewerEvent::Frame {
+                        image,
+                        width,
+                        height,
+                        fps,
+                        rtt_ms,
+                        decode_ms,
+                        route_label,
+                    } => {
+                        webrtc_active_bridge.store(true, Ordering::Release);
+                        StreamEvent::Frame {
+                            image,
+                            width,
+                            height,
+                            route_label,
+                            fps: Some(fps),
+                            rtt_ms,
+                            decode_ms: Some(decode_ms),
+                        }
+                    }
+                    ViewerEvent::Status(msg) => StreamEvent::Status(msg),
+                    ViewerEvent::Stopped(reason) => StreamEvent::Stopped(reason),
+                };
+                if ui_tx_bridge.unbounded_send(mapped).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    // Legacy HTTP fallback for older / Android peers that do not emit WebRTC offers.
+    if !request.urls.is_empty() {
+        spawn_legacy_http_fallback(
+            request.urls.clone(),
+            request.fps.clamp(1, 15),
+            stop_flag.clone(),
+            paused_flag.clone(),
+            webrtc_active,
+            ui_tx,
+        );
+    }
 
     let title = format!("屏幕共享 · {}", request.host_name);
     let session_id = request.session_id.clone();
     let stop_for_state = stop_flag.clone();
+    let ice_summary = ice_config.summary_label();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1040.0), px(680.0)),
+            size(px(1120.0), px(720.0)),
             cx,
         ))),
         titlebar: Some(TitlebarOptions {
@@ -122,7 +188,7 @@ pub(crate) fn open(request: ScreenViewerRequest, cx: &mut App) {
     };
 
     if let Ok(handle) = cx.open_window(options, |_, cx| {
-        cx.new(|cx| ScreenViewerView::new(request, stop_flag, paused_flag, rx, cx))
+        cx.new(|cx| ScreenViewerView::new(request, ice_summary, stop_flag, paused_flag, ui_rx, cx))
     }) {
         cx.global_mut::<ScreenViewerState>().active = Some(ActiveScreenViewer {
             handle: handle.into(),
@@ -131,6 +197,7 @@ pub(crate) fn open(request: ScreenViewerRequest, cx: &mut App) {
         });
     } else {
         stop_for_state.store(true, Ordering::Relaxed);
+        crate::webrtc_screen::stop_viewer(&session_id);
     }
 }
 
@@ -139,8 +206,10 @@ enum StreamEvent {
         image: Arc<RenderImage>,
         width: u32,
         height: u32,
-        active_host: String,
-        latency_ms: u64,
+        route_label: String,
+        fps: Option<f32>,
+        rtt_ms: Option<u64>,
+        decode_ms: Option<u64>,
     },
     Status(String),
     Stopped(String),
@@ -150,15 +219,18 @@ struct ScreenViewerView {
     peer_id: String,
     session_id: String,
     host_name: String,
-    candidate_hosts: Vec<String>,
+    ice_summary: String,
     history: Arc<HistoryManager>,
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     paused: bool,
     frame: Option<Arc<RenderImage>>,
     resolution: Option<(u32, u32)>,
-    active_host: Option<String>,
-    latency_ms: Option<u64>,
+    route_label: String,
+    fps: f32,
+    frame_timestamps: VecDeque<Instant>,
+    rtt_ms: Option<u64>,
+    decode_ms: Option<u64>,
     frame_count: u64,
     status_text: String,
     stopped: bool,
@@ -167,25 +239,13 @@ struct ScreenViewerView {
 impl ScreenViewerView {
     fn new(
         request: ScreenViewerRequest,
+        ice_summary: String,
         stop_flag: Arc<AtomicBool>,
         paused_flag: Arc<AtomicBool>,
         mut rx: mpsc::UnboundedReceiver<StreamEvent>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let candidate_hosts: Vec<String> = request
-            .urls
-            .iter()
-            .filter_map(|u| extract_url_host(u))
-            .collect();
-        let initial_status = if candidate_hosts.is_empty() {
-            "对端未提供可用直连地址".to_string()
-        } else {
-            format!(
-                "正在 P2P 直连（无中转服务器）· 尝试 {}…",
-                candidate_hosts.join(" / ")
-            )
-        };
-
+        let stop_for_tick = stop_flag.clone();
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
                 let alive = this.update(cx, |view, cx| {
@@ -194,15 +254,27 @@ impl ScreenViewerView {
                             image,
                             width,
                             height,
-                            active_host,
-                            latency_ms,
+                            route_label,
+                            fps,
+                            rtt_ms,
+                            decode_ms,
                         } => {
-                            view.frame = Some(image);
+                            // Explicitly evict the replaced frame from GPUI's GPU sprite atlas
+                            // so 60 FPS video never leaks VRAM.
+                            if let Some(old) = view.frame.replace(image) {
+                                cx.drop_image(old, None);
+                            }
+                            let now = Instant::now();
+                            view.frame_timestamps.push_back(now);
+                            view.prune_and_update_fps(now, fps);
                             view.resolution = Some((width, height));
-                            view.active_host = Some(active_host);
-                            view.latency_ms = Some(latency_ms);
+                            view.route_label = route_label;
+                            if let Some(r) = rtt_ms {
+                                view.rtt_ms = Some(r);
+                            }
+                            view.decode_ms = decode_ms;
                             view.frame_count = view.frame_count.saturating_add(1);
-                            view.status_text = "P2P 直连中".to_string();
+                            view.status_text = "连接中".to_string();
                         }
                         StreamEvent::Status(msg) => {
                             view.status_text = msg;
@@ -221,23 +293,59 @@ impl ScreenViewerView {
         })
         .detach();
 
+        // Keep the live FPS badge accurate even when frames stall or the screen is idle.
+        cx.spawn(async move |this, cx| {
+            while !stop_for_tick.load(Ordering::Relaxed) {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |view, cx| {
+                    if view.frame.is_some() && !view.paused && !view.stopped {
+                        view.prune_and_update_fps(Instant::now(), None);
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             peer_id: request.peer_id,
             session_id: request.session_id,
             host_name: request.host_name,
-            candidate_hosts,
+            ice_summary,
             history: request.history,
             stop_flag,
             paused_flag,
             paused: false,
             frame: None,
             resolution: None,
-            active_host: None,
-            latency_ms: None,
+            route_label: "WebRTC 握手中…".to_string(),
+            fps: 0.0,
+            frame_timestamps: VecDeque::with_capacity(96),
+            rtt_ms: None,
+            decode_ms: None,
             frame_count: 0,
-            status_text: initial_status,
+            status_text: "正在建立 WebRTC H.264 60 FPS 连接…".to_string(),
             stopped: false,
         }
+    }
+
+    fn prune_and_update_fps(&mut self, now: Instant, decoder_fps: Option<f32>) {
+        let cutoff = now.checked_sub(Duration::from_secs(1));
+        while let Some(&front) = self.frame_timestamps.front() {
+            if cutoff.is_some_and(|c| front < c) {
+                self.frame_timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        let rolling = self.frame_timestamps.len() as f32;
+        self.fps = match decoder_fps {
+            Some(df) if df > 0.5 && rolling > 0.0 => df.max(rolling),
+            _ => rolling,
+        };
     }
 
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
@@ -246,13 +354,17 @@ impl ScreenViewerView {
         self.status_text = if self.paused {
             "已暂停刷新".to_string()
         } else {
-            "P2P 直连中".to_string()
+            "WebRTC 实时流中".to_string()
         };
         cx.notify();
     }
 
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(old) = self.frame.take() {
+            cx.drop_image(old, Some(window));
+        }
+        crate::webrtc_screen::stop_viewer(&self.session_id);
         self.history
             .stop_screen_share(&self.session_id, Some(&self.peer_id));
         if cx.has_global::<ScreenViewerState>()
@@ -271,6 +383,7 @@ impl ScreenViewerView {
 impl Drop for ScreenViewerView {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        crate::webrtc_screen::stop_viewer(&self.session_id);
         self.history
             .stop_screen_share(&self.session_id, Some(&self.peer_id));
     }
@@ -278,13 +391,31 @@ impl Drop for ScreenViewerView {
 
 impl Render for ScreenViewerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let route_badge = match &self.active_host {
-            Some(host) => format!("直连 {host} · 无中转服务器"),
-            None => "无中转服务器 · 探测网卡中".to_string(),
+        let fps_rounded = self.fps.round() as u32;
+        let fps_color = if fps_rounded >= 25 {
+            ONLINE_GREEN
+        } else if fps_rounded >= 10 {
+            0xF59E0B
+        } else {
+            DANGER_RED
         };
-        let metrics = match (self.resolution, self.latency_ms) {
-            (Some((w, h)), Some(ms)) => format!("{w}×{h} · {ms} ms · #{}", self.frame_count),
-            _ => self.status_text.clone(),
+        let fps_badge_text = if self.frame.is_some() {
+            format!("{fps_rounded} FPS")
+        } else {
+            "-- FPS".to_string()
+        };
+
+        let metrics = if let Some((w, h)) = self.resolution {
+            let mut parts = vec![format!("{w}×{h}")];
+            if let Some(rtt) = self.rtt_ms {
+                parts.push(format!("RTT {rtt} ms"));
+            }
+            if let Some(dec) = self.decode_ms {
+                parts.push(format!("解码 {dec} ms"));
+            }
+            parts.join(" · ")
+        } else {
+            self.status_text.clone()
         };
 
         v_flex()
@@ -328,12 +459,23 @@ impl Render for ScreenViewerView {
                                     .bg(gpui::white().opacity(0.08))
                                     .text_size(px(11.0))
                                     .text_color(gpui::white().opacity(0.85))
-                                    .child(SharedString::from(route_badge)),
+                                    .child(SharedString::from(self.route_label.clone())),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(5.0))
+                                    .bg(gpui::rgb(fps_color).opacity(0.18))
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(gpui::rgb(fps_color))
+                                    .child(SharedString::from(fps_badge_text)),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(gpui::white().opacity(0.55))
+                                    .text_color(gpui::white().opacity(0.6))
                                     .child(SharedString::from(metrics)),
                             ),
                     )
@@ -412,12 +554,8 @@ impl Render for ScreenViewerView {
                                     .text_size(px(11.5))
                                     .text_color(gpui::white().opacity(0.5))
                                     .child(SharedString::from(format!(
-                                        "候选网卡：{}",
-                                        if self.candidate_hosts.is_empty() {
-                                            "无".to_string()
-                                        } else {
-                                            self.candidate_hosts.join(", ")
-                                        }
+                                        "网络策略：{}",
+                                        self.ice_summary
                                     ))),
                             )
                             .into_any_element(),
@@ -426,18 +564,32 @@ impl Render for ScreenViewerView {
     }
 }
 
-fn spawn_frame_fetcher(
+/// Legacy HTTP JPEG fallback that only activates if a peer never starts WebRTC within
+/// [`LEGACY_FALLBACK_GRACE`] (e.g. an older desktop build or Android host).
+fn spawn_legacy_http_fallback(
     urls: Vec<String>,
     fps: u8,
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    webrtc_active: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) {
     std::thread::spawn(move || {
-        if urls.is_empty() {
-            let _ = tx.unbounded_send(StreamEvent::Stopped("对端没有可用的直连网卡地址".into()));
+        let wait_started = Instant::now();
+        while wait_started.elapsed() < LEGACY_FALLBACK_GRACE {
+            if stop_flag.load(Ordering::Relaxed) || webrtc_active.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if stop_flag.load(Ordering::Relaxed) || webrtc_active.load(Ordering::Acquire) {
             return;
         }
+
+        let _ = tx.unbounded_send(StreamEvent::Status(
+            "对端未启用 WebRTC，已回退兼容 HTTP 画面流…".into(),
+        ));
+
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_millis(2500)))
             .http_status_as_error(false)
@@ -445,9 +597,8 @@ fn spawn_frame_fetcher(
             .new_agent();
         let frame_interval = Duration::from_millis(1000 / u64::from(fps.max(1)));
         let mut active_idx = 0usize;
-        let mut consecutive_failures = 0usize;
 
-        while !stop_flag.load(Ordering::Relaxed) {
+        while !stop_flag.load(Ordering::Relaxed) && !webrtc_active.load(Ordering::Acquire) {
             if paused_flag.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(120));
                 continue;
@@ -463,53 +614,38 @@ fn spawn_frame_fetcher(
                         ));
                         break;
                     }
-                    if status == 200 {
-                        if let Ok(bytes) = resp
+                    if status == 200
+                        && let Ok(bytes) = resp
                             .body_mut()
                             .with_config()
                             .limit(MAX_FRAME_BYTES)
                             .read_to_vec()
-                            && let Some((image, w, h)) =
-                                crate::icons::png_to_render_image(&bytes, 1920)
-                        {
-                            consecutive_failures = 0;
-                            let latency_ms = started.elapsed().as_millis() as u64;
-                            let active_host =
-                                extract_url_host(url).unwrap_or_else(|| "direct".into());
-                            if tx
-                                .unbounded_send(StreamEvent::Frame {
-                                    image,
-                                    width: w.round() as u32,
-                                    height: h.round() as u32,
-                                    active_host,
-                                    latency_ms,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
+                        && let Some((image, w, h)) = crate::icons::png_to_render_image(&bytes, 1920)
+                    {
+                        if webrtc_active.load(Ordering::Acquire) {
+                            break;
                         }
-                    } else {
-                        consecutive_failures += 1;
-                        let _ = tx.unbounded_send(StreamEvent::Status(format!(
-                            "对端屏幕采集暂不可用 (HTTP {status})，重试中…"
-                        )));
-                        std::thread::sleep(Duration::from_millis(500));
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        let host = extract_url_host(url).unwrap_or_else(|| "direct".into());
+                        if tx
+                            .unbounded_send(StreamEvent::Frame {
+                                image,
+                                width: w.round() as u32,
+                                height: h.round() as u32,
+                                route_label: format!("HTTP 兼容 · {host}"),
+                                fps: None,
+                                rtt_ms: Some(latency_ms),
+                                decode_ms: None,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
                 Err(_) => {
-                    consecutive_failures += 1;
-                    // Automatically fail over to the next NIC (e.g. LAN -> ZeroTier)!
                     if urls.len() > 1 {
                         active_idx = (active_idx + 1) % urls.len();
-                        let next_host = extract_url_host(&urls[active_idx]).unwrap_or_default();
-                        let _ = tx.unbounded_send(StreamEvent::Status(format!(
-                            "当前网卡不通，自动切换下一网卡：{next_host}…"
-                        )));
-                    } else {
-                        let _ = tx.unbounded_send(StreamEvent::Status(format!(
-                            "直连超时，重试中…（第 {consecutive_failures} 次）"
-                        )));
                     }
                     std::thread::sleep(Duration::from_millis(300));
                 }

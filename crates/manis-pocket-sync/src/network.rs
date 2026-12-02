@@ -1355,6 +1355,14 @@ impl NetworkManager {
             } => {
                 self.send_screen_share_stop(&peer_id, &session_id);
             }
+            SyncCommand::SendScreenShareSignal {
+                peer_id,
+                session_id,
+                kind,
+                payload,
+            } => {
+                self.send_screen_share_signal(&peer_id, &session_id, &kind, &payload);
+            }
             SyncCommand::SendFileChunk {
                 peer_id,
                 request_id,
@@ -1716,6 +1724,19 @@ impl NetworkManager {
                 });
                 self.respond_chat(channel, true, None);
             }
+            ChatWireRequest::ScreenShareSignal {
+                session_id,
+                kind,
+                payload,
+            } => {
+                self.state_emit(&SyncEvent::ScreenShareSignal {
+                    peer_id: peer.to_string(),
+                    session_id,
+                    kind,
+                    payload,
+                });
+                self.respond_chat(channel, true, None);
+            }
         }
     }
 
@@ -2039,6 +2060,32 @@ impl NetworkManager {
             &peer,
             ChatWireRequest::ScreenShareStop {
                 session_id: session_id.to_string(),
+            },
+        );
+    }
+
+    fn send_screen_share_signal(
+        &mut self,
+        peer_id: &str,
+        session_id: &str,
+        kind: &str,
+        payload: &str,
+    ) {
+        let Ok(peer) = peer_id.parse::<PeerId>() else {
+            return;
+        };
+        if peer == self.local_peer_id
+            || !self.paired_peers.contains(&peer)
+            || !self.swarm.is_connected(&peer)
+        {
+            return;
+        }
+        self.swarm.behaviour_mut().chat.send_request(
+            &peer,
+            ChatWireRequest::ScreenShareSignal {
+                session_id: session_id.to_string(),
+                kind: kind.to_string(),
+                payload: payload.to_string(),
             },
         );
     }

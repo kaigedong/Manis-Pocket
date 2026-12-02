@@ -87,6 +87,12 @@ pub struct SettingsView {
     /// Editable local device name shown to nearby and paired peers.
     device_name_input: gpui::Entity<InputState>,
     device_name_hint: Option<String>,
+    /// Optional WebRTC STUN/TURN relay inputs for cross-NAT screen sharing.
+    stun_url_input: gpui::Entity<InputState>,
+    turn_url_input: gpui::Entity<InputState>,
+    turn_user_input: gpui::Entity<InputState>,
+    turn_pass_input: gpui::Entity<InputState>,
+    ice_hint: Option<String>,
     /// Diagnostic-only field: lets the same input component be tried in a normal
     /// window, which tells apart "the panel window" from "the text element".
     probe: Option<gpui::Entity<InputState>>,
@@ -102,10 +108,52 @@ impl SettingsView {
     ) -> Self {
         let settings = Settings::load(&database_path);
         let initial_name = settings.sync_device_name.clone();
+        let initial_ice = crate::webrtc_screen::ScreenShareIceConfig::load(&settings);
         let device_name_input = cx.new(|cx| {
             let mut input =
                 InputState::new(window, cx).placeholder(SharedString::from("输入本机设备名称"));
             input.set_value(SharedString::from(initial_name), window, cx);
+            input
+        });
+        let stun_url_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(SharedString::from(
+                "可选，例如 stun:stun.cloudflare.com:3478",
+            ));
+            if !initial_ice.stun_url.is_empty() {
+                input.set_value(SharedString::from(initial_ice.stun_url.clone()), window, cx);
+            }
+            input
+        });
+        let turn_url_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx)
+                .placeholder(SharedString::from("可选，例如 turn:relay.example.com:3478"));
+            if !initial_ice.turn_url.is_empty() {
+                input.set_value(SharedString::from(initial_ice.turn_url.clone()), window, cx);
+            }
+            input
+        });
+        let turn_user_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder(SharedString::from("TURN 用户名（可选）"));
+            if !initial_ice.turn_username.is_empty() {
+                input.set_value(
+                    SharedString::from(initial_ice.turn_username.clone()),
+                    window,
+                    cx,
+                );
+            }
+            input
+        });
+        let turn_pass_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder(SharedString::from("TURN 密码（可选）"));
+            if !initial_ice.turn_credential.is_empty() {
+                input.set_value(
+                    SharedString::from(initial_ice.turn_credential.clone()),
+                    window,
+                    cx,
+                );
+            }
             input
         });
         cx.subscribe_in(
@@ -143,12 +191,48 @@ impl SettingsView {
             updater,
             device_name_input,
             device_name_hint: None,
+            stun_url_input,
+            turn_url_input,
+            turn_user_input,
+            turn_pass_input,
+            ice_hint: None,
             probe,
         }
     }
 
     fn save(&self) {
         self.settings.save(&self.database_path);
+    }
+
+    fn save_ice_config(&mut self, cx: &mut Context<Self>) {
+        let cfg = crate::webrtc_screen::ScreenShareIceConfig {
+            stun_url: self.stun_url_input.read(cx).value().trim().to_string(),
+            turn_url: self.turn_url_input.read(cx).value().trim().to_string(),
+            turn_username: self.turn_user_input.read(cx).value().trim().to_string(),
+            turn_credential: self.turn_pass_input.read(cx).value().trim().to_string(),
+        };
+        cfg.save(&mut self.settings, &self.database_path);
+        self.ice_hint = Some(format!("已保存：{}", cfg.summary_label()));
+        cx.notify();
+    }
+
+    fn clear_ice_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stun_url_input.update(cx, |input, cx| {
+            input.set_value(SharedString::from(""), window, cx)
+        });
+        self.turn_url_input.update(cx, |input, cx| {
+            input.set_value(SharedString::from(""), window, cx)
+        });
+        self.turn_user_input.update(cx, |input, cx| {
+            input.set_value(SharedString::from(""), window, cx)
+        });
+        self.turn_pass_input.update(cx, |input, cx| {
+            input.set_value(SharedString::from(""), window, cx)
+        });
+        crate::webrtc_screen::ScreenShareIceConfig::default()
+            .save(&mut self.settings, &self.database_path);
+        self.ice_hint = Some("已恢复纯局域网直连（无中转）".to_string());
+        cx.notify();
     }
 
     fn save_device_name(&mut self, cx: &mut Context<Self>) {
@@ -790,6 +874,93 @@ impl SettingsView {
                                 ),
                         )
                         .children(self.device_name_hint.clone().map(|hint| {
+                            div()
+                                .text_xs()
+                                .text_color(gpui::rgb(0x0A84FF))
+                                .child(SharedString::from(hint))
+                        }))
+                        .into_any_element(),
+                );
+                let current_ice = crate::webrtc_screen::ScreenShareIceConfig::load(&self.settings);
+                rows.push(
+                    v_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(gpui::black().opacity(0.08))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(gpui::black().opacity(0.8))
+                                .child("屏幕共享 WebRTC 中转（可选 STUN / TURN）"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(gpui::black().opacity(0.55))
+                                .child(SharedString::from(format!(
+                                    "当前：{}（局域网默认直连 60 FPS，跨公网穿透可填自建 coturn）",
+                                    current_ice.summary_label()
+                                ))),
+                        )
+                        .child(Input::new(&self.stun_url_input).xsmall())
+                        .child(Input::new(&self.turn_url_input).xsmall())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(Input::new(&self.turn_user_input).xsmall()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(Input::new(&self.turn_pass_input).xsmall()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id("sync-ice-save")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(5.0))
+                                        .bg(gpui::rgb(0x0A84FF))
+                                        .text_xs()
+                                        .text_color(gpui::white())
+                                        .cursor_pointer()
+                                        .child("保存中转配置")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_ice_config(cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("sync-ice-clear")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(5.0))
+                                        .bg(gpui::black().opacity(0.06))
+                                        .hover(|s| s.bg(gpui::black().opacity(0.12)))
+                                        .text_xs()
+                                        .text_color(gpui::black().opacity(0.75))
+                                        .cursor_pointer()
+                                        .child("恢复纯局域网")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_ice_config(window, cx);
+                                        })),
+                                ),
+                        )
+                        .children(self.ice_hint.clone().map(|hint| {
                             div()
                                 .text_xs()
                                 .text_color(gpui::rgb(0x0A84FF))

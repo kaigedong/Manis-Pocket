@@ -180,6 +180,13 @@ pub enum SyncCommand {
         peer_id: String,
         session_id: String,
     },
+    /// Sends a WebRTC signaling message (SDP offer/answer or ICE candidate) to `peer_id`.
+    SendScreenShareSignal {
+        peer_id: String,
+        session_id: String,
+        kind: String,
+        payload: String,
+    },
     /// Send a file chunk to a peer.
     SendFileChunk {
         peer_id: String,

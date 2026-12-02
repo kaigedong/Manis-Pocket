@@ -213,7 +213,7 @@ const ICON_TEXTURE_SIZE: u32 = 64;
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use image::{Frame, ImageBuffer, Rgba};
+    use image::Frame;
     use objc2::AnyThread;
     use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSWorkspace};
     use objc2_foundation::{NSDictionary, NSString};
@@ -265,19 +265,37 @@ mod macos {
                     decoded.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
             }
         }
-        let decoded = decoded.to_rgba8();
+        let mut decoded = decoded.to_rgba8();
+        rgba_to_bgra_in_place(decoded.as_mut());
         let (width, height) = decoded.dimensions();
-        let buffer: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_raw(width, height, decoded.into_raw())?;
         Some((
-            Arc::new(RenderImage::new(vec![Frame::new(buffer)])),
+            Arc::new(RenderImage::new(vec![Frame::new(decoded)])),
             width as f32,
             height as f32,
         ))
     }
 }
 
-/// Decodes PNG bytes for display, scaled down to `max_width`.
+/// Converts packed 8-bit `RGBA` pixels in place into GPUI's `BGRA` byte order.
+pub(crate) fn rgba_to_bgra_in_place(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+}
+
+/// Wraps an already `BGRA`-ordered pixel buffer directly into a GPUI [`RenderImage`].
+pub(crate) fn bgra_to_render_image(
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+) -> Option<Arc<RenderImage>> {
+    use image::{Frame, ImageBuffer, Rgba};
+
+    let buffer: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(buffer)])))
+}
+
+/// Decodes PNG/JPEG bytes for display, scaled down to `max_width`.
 ///
 /// Returns the image and the size it should occupy. A 4000 px screenshot would
 /// otherwise be uploaded as a 4000 px texture just to be drawn 380 px wide.
@@ -285,15 +303,18 @@ pub fn png_to_render_image(bytes: &[u8], max_width: u32) -> Option<(Arc<RenderIm
     png_to_render_images(bytes, &[max_width])?.pop()
 }
 
-/// Decodes PNG bytes once and returns one render image per requested width.
+/// Decodes PNG/JPEG bytes once and returns one render image per requested width.
 ///
 /// The hover zoom wants a screen-sized copy and a near-native one; decoding the
-/// PNG twice would double the cost of the slowest step.
+/// image twice would double the cost of the slowest step.
 pub fn png_to_render_images(
     bytes: &[u8],
     max_widths: &[u32],
 ) -> Option<Vec<(Arc<RenderImage>, f32, f32)>> {
     let decoded = image::load_from_memory(bytes).ok()?;
+    if max_widths.len() == 1 {
+        return Some(vec![scaled_render_image(decoded, max_widths[0])?]);
+    }
     max_widths
         .iter()
         .map(|max_width| scaled_render_image(decoded.clone(), *max_width))
@@ -304,7 +325,7 @@ fn scaled_render_image(
     mut decoded: image::DynamicImage,
     max_width: u32,
 ) -> Option<(Arc<RenderImage>, f32, f32)> {
-    use image::{Frame, ImageBuffer, Rgba};
+    use image::Frame;
 
     if decoded.width() > max_width {
         let height = (decoded.height() as f64 * (max_width as f64 / decoded.width() as f64))
@@ -313,14 +334,39 @@ fn scaled_render_image(
         decoded = decoded.resize(max_width, height, image::imageops::FilterType::Triangle);
     }
     let (width, height) = (decoded.width(), decoded.height());
-    let rgba = decoded.to_rgba8();
-    let buffer: ImageBuffer<Rgba<u8>, Vec<u8>> =
-        ImageBuffer::from_raw(width, height, rgba.into_raw())?;
+    let mut bgra = decoded.into_rgba8();
+    // GPUI RenderImage expects BGRA byte order on both Metal and wgpu backends.
+    rgba_to_bgra_in_place(bgra.as_mut());
     Some((
-        Arc::new(RenderImage::new(vec![Frame::new(buffer)])),
+        Arc::new(RenderImage::new(vec![Frame::new(bgra)])),
         width as f32,
         height as f32,
     ))
+}
+
+#[cfg(test)]
+mod pixel_format_tests {
+    use super::*;
+
+    #[test]
+    fn png_to_render_image_converts_rgba_to_bgra() {
+        let mut img = image::RgbaImage::new(2, 2);
+        for pixel in img.pixels_mut() {
+            // Pure warm orange-red in RGBA: R=240, G=120, B=20, A=255.
+            *pixel = image::Rgba([240, 120, 20, 255]);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode test png");
+
+        let (render, w, h) =
+            png_to_render_image(png.get_ref(), 16).expect("decode into RenderImage");
+        assert_eq!((w as u32, h as u32), (2, 2));
+        let bytes = render.as_bytes(0).expect("frame 0 bytes");
+        // GPUI expects BGRA: B=20, G=120, R=240, A=255.
+        assert_eq!(&bytes[..4], &[20, 120, 240, 255]);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

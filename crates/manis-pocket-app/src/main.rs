@@ -30,6 +30,7 @@ mod settings_ui;
 mod sync_runtime;
 mod tray;
 mod updater;
+mod webrtc_screen;
 
 use panel::{HistoryPanel, PANEL_MARGIN, TIMELINE_RAIL_WIDTH, copy_entry_to_clipboard};
 
@@ -64,7 +65,7 @@ fn history() -> Arc<HistoryManager> {
 /// `--database` override, set once before anything reads the path.
 static DATABASE_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-fn storage_path() -> String {
+pub(crate) fn storage_path() -> String {
     if let Some(path) = DATABASE_OVERRIDE.get() {
         return path.clone();
     }

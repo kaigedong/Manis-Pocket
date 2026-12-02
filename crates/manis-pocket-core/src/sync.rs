@@ -458,7 +458,7 @@ impl SyncEngine {
                             SyncEvent::ScreenShareRequested {
                                 peer_id,
                                 session_id,
-                                ..
+                                requester_name,
                             } => {
                                 // Security gate: only paired `SelfDevice` peers may view our screen.
                                 let allowed = storage
@@ -468,30 +468,41 @@ impl SyncEngine {
                                     })
                                     .unwrap_or(false);
                                 let port = share_port_cb.load(Ordering::Relaxed);
-                                if allowed && port > 0 {
-                                    let token = uuid::Uuid::new_v4().simple().to_string();
-                                    let expires_at =
-                                        chrono::Utc::now().timestamp_millis() + 2 * 60 * 60 * 1000;
-                                    share_registry_cb.register_screen(ScreenGrant {
-                                        session_id: session_id.clone(),
-                                        token: token.clone(),
-                                        expires_at: Some(expires_at),
-                                        revoked: false,
-                                    });
-                                    let hosts = resolve_advertised_hosts(&advertised_hosts_cb);
-                                    let urls: Vec<String> = hosts
-                                        .iter()
-                                        .map(|h| build_screen_url(h, port, &session_id, &token))
-                                        .collect();
-                                    let _ = command_tx_cb.send(SyncCommand::SendScreenShareOffer {
-                                        peer_id,
-                                        session_id,
-                                        host_name: device_name_cb.clone(),
-                                        urls,
-                                        width: 0,
-                                        height: 0,
-                                        fps: 6,
-                                    });
+                                if allowed {
+                                    if port > 0 {
+                                        let token = uuid::Uuid::new_v4().simple().to_string();
+                                        let expires_at = chrono::Utc::now().timestamp_millis()
+                                            + 2 * 60 * 60 * 1000;
+                                        share_registry_cb.register_screen(ScreenGrant {
+                                            session_id: session_id.clone(),
+                                            token: token.clone(),
+                                            expires_at: Some(expires_at),
+                                            revoked: false,
+                                        });
+                                        let hosts = resolve_advertised_hosts(&advertised_hosts_cb);
+                                        let urls: Vec<String> = hosts
+                                            .iter()
+                                            .map(|h| build_screen_url(h, port, &session_id, &token))
+                                            .collect();
+                                        let _ =
+                                            command_tx_cb.send(SyncCommand::SendScreenShareOffer {
+                                                peer_id: peer_id.clone(),
+                                                session_id: session_id.clone(),
+                                                host_name: device_name_cb.clone(),
+                                                urls,
+                                                width: 0,
+                                                height: 0,
+                                                fps: 60,
+                                            });
+                                    }
+                                    notify_chat(
+                                        &chat_listener,
+                                        ChatSyncEvent::ScreenShareRequested {
+                                            peer_id,
+                                            session_id,
+                                            requester_name,
+                                        },
+                                    );
                                 }
                             }
                             SyncEvent::ScreenShareOffered {
@@ -515,6 +526,31 @@ impl SyncEngine {
                                         fps,
                                     },
                                 );
+                            }
+                            SyncEvent::ScreenShareSignal {
+                                peer_id,
+                                session_id,
+                                kind,
+                                payload,
+                            } => {
+                                // Security gate: ignore WebRTC signaling from non-SelfDevice peers.
+                                let allowed = storage
+                                    .lock()
+                                    .map(|g| {
+                                        g.get_peer_trust_tier(&peer_id) == TrustTier::SelfDevice
+                                    })
+                                    .unwrap_or(false);
+                                if allowed {
+                                    notify_chat(
+                                        &chat_listener,
+                                        ChatSyncEvent::ScreenShareSignal {
+                                            peer_id,
+                                            session_id,
+                                            kind,
+                                            payload,
+                                        },
+                                    );
+                                }
                             }
                             SyncEvent::ScreenShareStopped { session_id, .. } => {
                                 share_registry_cb.revoke_screen(&session_id);
@@ -794,6 +830,22 @@ impl SyncEngine {
                 session_id,
             });
         }
+    }
+
+    /// Sends a WebRTC signaling message (SDP offer/answer or ICE candidate) to `peer_id`.
+    pub fn send_screen_share_signal(
+        &self,
+        peer_id: String,
+        session_id: String,
+        kind: String,
+        payload: String,
+    ) {
+        self.send(SyncCommand::SendScreenShareSignal {
+            peer_id,
+            session_id,
+            kind,
+            payload,
+        });
     }
 
     /// Registers a local path grant in the running embedded HTTP/WebDAV share server.

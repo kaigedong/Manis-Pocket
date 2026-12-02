@@ -59,16 +59,14 @@ fn load_icon(class: &str) -> Option<Arc<RenderImage>> {
     // SVG elements). RenderImage wants premultiplied RGBA, which is exactly what
     // the rasteriser produces.
     if let Ok(decoded) = image::load_from_memory(&bytes) {
-        let decoded = decoded.to_rgba8();
-        let (width, height) = decoded.dimensions();
-        let buffer: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
-            image::ImageBuffer::from_raw(width, height, decoded.into_raw())?;
-        return Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])));
+        let mut bgra = decoded.into_rgba8();
+        crate::icons::rgba_to_bgra_in_place(bgra.as_mut());
+        return Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])));
     }
     rasterize_svg(&bytes, ICON_PIXELS)
 }
 
-/// Renders an SVG icon into RGBA at roughly `target` pixels on its long side.
+/// Renders an SVG icon into premultiplied BGRA at roughly `target` pixels on its long side.
 fn rasterize_svg(bytes: &[u8], target: u32) -> Option<Arc<RenderImage>> {
     let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
     let size = tree.size();
@@ -88,8 +86,10 @@ fn rasterize_svg(bytes: &[u8], target: u32) -> Option<Arc<RenderImage>> {
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
+    let mut raw = pixmap.take();
+    crate::icons::rgba_to_bgra_in_place(&mut raw);
     let buffer: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
-        image::ImageBuffer::from_raw(pixels.0, pixels.1, pixmap.take())?;
+        image::ImageBuffer::from_raw(pixels.0, pixels.1, raw)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 

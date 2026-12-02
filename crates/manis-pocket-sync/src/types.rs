@@ -257,6 +257,14 @@ pub enum SyncEvent {
     /// Notification that a P2P screen-share session was stopped by either side.
     #[serde(rename = "screen_share_stopped")]
     ScreenShareStopped { peer_id: String, session_id: String },
+    /// WebRTC signaling envelope (SDP offer/answer or ICE candidate) exchanged over libp2p.
+    #[serde(rename = "screen_share_signal")]
+    ScreenShareSignal {
+        peer_id: String,
+        session_id: String,
+        kind: String,
+        payload: String,
+    },
 }
 
 /// Direct, paired-only clipboard state protocol.
@@ -355,6 +363,12 @@ pub enum ChatWireRequest {
     },
     ScreenShareStop {
         session_id: String,
+    },
+    /// WebRTC signaling envelope (SDP offer/answer or ICE candidate) for high-FPS screen sharing.
+    ScreenShareSignal {
+        session_id: String,
+        kind: String,
+        payload: String,
     },
 }
 

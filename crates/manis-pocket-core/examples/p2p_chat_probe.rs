@@ -164,6 +164,13 @@ fn main() {
                 ChatSyncEvent::ShareUpdated { share_id } => {
                     println!("CHAT share_updated share={share_id}");
                 }
+                ChatSyncEvent::ScreenShareRequested {
+                    peer_id,
+                    session_id,
+                    ..
+                } => {
+                    println!("CHAT screen_requested peer={peer_id} session={session_id}");
+                }
                 ChatSyncEvent::ScreenShareOffered {
                     session_id, urls, ..
                 } => {
@@ -171,6 +178,11 @@ fn main() {
                         "CHAT screen_offered session={session_id} url={}",
                         urls.first().map(String::as_str).unwrap_or("")
                     );
+                }
+                ChatSyncEvent::ScreenShareSignal {
+                    session_id, kind, ..
+                } => {
+                    println!("CHAT screen_signal session={session_id} kind={kind}");
                 }
                 ChatSyncEvent::ScreenShareStopped { session_id } => {
                     println!("CHAT screen_stopped session={session_id}");

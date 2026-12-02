@@ -1004,6 +1004,26 @@ impl HistoryManager {
         }
     }
 
+    /// Sends a WebRTC signaling envelope (SDP offer/answer or ICE candidate) over libp2p.
+    pub fn send_screen_share_signal(
+        &self,
+        peer_id: &str,
+        session_id: &str,
+        kind: &str,
+        payload: &str,
+    ) {
+        if let Ok(guard) = self.sync_engine.lock()
+            && let Some(engine) = guard.as_ref()
+        {
+            engine.send_screen_share_signal(
+                peer_id.to_string(),
+                session_id.to_string(),
+                kind.to_string(),
+                payload.to_string(),
+            );
+        }
+    }
+
     /// Lists all direct and group conversations ordered by most recent activity first.
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, CoreError> {
         let storage = self

@@ -559,6 +559,7 @@ pub fn ensure_started(history: Arc<HistoryManager>, settings: &Settings) -> bool
         return true;
     }
 
+    let history_chat = history.clone();
     history.set_chat_listener(Arc::new(move |event| match event {
         ChatSyncEvent::MessageReceived {
             conversation_id, ..
@@ -574,6 +575,20 @@ pub fn ensure_started(history: Arc<HistoryManager>, settings: &Settings) -> bool
             broadcast(SyncNotice::ChatUpdated {
                 conversation_id: None,
             });
+        }
+        ChatSyncEvent::ScreenShareRequested {
+            peer_id,
+            session_id,
+            ..
+        } => {
+            let latest_settings = Settings::load(&crate::storage_path());
+            let ice_config = crate::webrtc_screen::ScreenShareIceConfig::load(&latest_settings);
+            crate::webrtc_screen::start_host_session(
+                history_chat.clone(),
+                peer_id,
+                session_id,
+                ice_config,
+            );
         }
         ChatSyncEvent::ScreenShareOffered {
             peer_id,
@@ -591,7 +606,16 @@ pub fn ensure_started(history: Arc<HistoryManager>, settings: &Settings) -> bool
                 fps,
             });
         }
+        ChatSyncEvent::ScreenShareSignal {
+            session_id,
+            kind,
+            payload,
+            ..
+        } => {
+            crate::webrtc_screen::handle_incoming_signal(&session_id, &kind, &payload);
+        }
         ChatSyncEvent::ScreenShareStopped { session_id } => {
+            crate::webrtc_screen::stop_session(&session_id);
             broadcast(SyncNotice::ScreenShareStopped { session_id });
         }
     }));

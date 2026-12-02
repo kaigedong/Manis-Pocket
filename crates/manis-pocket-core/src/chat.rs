@@ -305,6 +305,15 @@ pub enum ChatSyncEvent {
         /// Share identifier affected.
         share_id: String,
     },
+    /// A `SelfDevice` peer requested to view our screen (used to spin up a WebRTC host session).
+    ScreenShareRequested {
+        /// Peer ID requesting the screen stream.
+        peer_id: String,
+        /// Stable session ID.
+        session_id: String,
+        /// Requesting device display name.
+        requester_name: String,
+    },
     /// A serverless P2P screen-sharing offer arrived from a `SelfDevice` peer.
     ScreenShareOffered {
         /// Peer ID hosting the screen stream.
@@ -313,7 +322,7 @@ pub enum ChatSyncEvent {
         session_id: String,
         /// Host device display name.
         host_name: String,
-        /// Ordered direct multi-NIC frame URLs (zero intermediate server).
+        /// Ordered direct multi-NIC frame URLs (legacy/Android HTTP fallback).
         urls: Vec<String>,
         /// Optional width hint in pixels.
         width: u32,
@@ -321,6 +330,17 @@ pub enum ChatSyncEvent {
         height: u32,
         /// Target refresh rate hint.
         fps: u8,
+    },
+    /// WebRTC signaling envelope (SDP offer/answer or ICE candidate) for an active screen session.
+    ScreenShareSignal {
+        /// Remote `SelfDevice` peer ID.
+        peer_id: String,
+        /// Stable session ID.
+        session_id: String,
+        /// Signal type (`"webrtc_offer"`, `"webrtc_answer"`, `"ice_candidate"`).
+        kind: String,
+        /// Signal payload (SDP or serialized ICE candidate).
+        payload: String,
     },
     /// A P2P screen-sharing session was stopped by either side.
     ScreenShareStopped {

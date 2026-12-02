@@ -1104,7 +1104,7 @@ impl HistoryPanel {
                 urls,
                 fps,
             } => {
-                let hint = format!("已建立与「{host_name}」的 P2P 屏幕直连（无中转服务器）");
+                let hint = format!("正在与「{host_name}」建立 WebRTC 60 FPS 屏幕连接…");
                 self.chat_status_hint = Some(hint.clone());
                 self.device_status_hint = Some(hint);
                 screen_window::open(

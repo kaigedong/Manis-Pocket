@@ -26,6 +26,11 @@ global-hotkey = "0.10.0"
 image = "0.25.10"
 env_logger = "0.11.11"
 regex = "1.13.1"
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+webrtc = "0.17"
+openh264 = "0.9"
+yuvutils-rs = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 # macOS in-app bundle updater zip extraction (also unit-tested on Linux CI).
@@ -38,6 +43,8 @@ ksni = { version = "0.3.7", features = ["blocking"] }
 # way. Both crates are already in the tree through gpui, so this costs no new
 # downloads.
 resvg = "0.46"
+# Pure-Rust X11 screen capture for WebRTC host mode (no extra C system headers).
+x11rb = { version = "0.13", features = ["shm"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 # Native clipboard & tray on macOS and Windows; Wayland uses wl-clipboard + D-Bus ksni.
@@ -58,4 +65,19 @@ objc2-app-kit = { version = "0.3", features = [
     "NSImageRep",
 ] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSData", "NSDictionary"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSData", "NSDictionary", "NSArray", "NSError"] }
+objc2-core-foundation = { version = "0.3", features = ["CFCGTypes", "CFDictionary", "CFNumber", "CFString", "CFBase", "CFArray"] }
+objc2-core-graphics = { version = "0.3", features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGImage"] }
+objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMFormatDescription", "CMBlockBuffer", "CMTime"] }
+objc2-core-video = { version = "0.3", features = ["CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVBase"] }
+objc2-screen-capture-kit = { version = "0.3", features = [
+    "SCShareableContent",
+    "SCStream",
+    "SCError",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+] }
+block2 = "0.6"
+dispatch2 = "0.3"

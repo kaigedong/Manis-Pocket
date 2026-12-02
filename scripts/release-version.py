@@ -6,14 +6,19 @@ import re
 
 
 BASE_VERSION = "2.7.0"
+# Preserves monotonic build numbers and versions (> 2.7.150) after recreating the
+# GitHub repository, where GITHUB_RUN_NUMBER restarts at 1.
+BUILD_NUMBER_OFFSET = 150
 VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 
 def release_version(ref, run_number, event):
     if not re.fullmatch(r"[1-9][0-9]*", run_number):
         raise ValueError("run number must be a positive integer")
-    if int(run_number) > 2_100_000_000:
+    build_number_int = int(run_number) + BUILD_NUMBER_OFFSET
+    if build_number_int > 2_100_000_000:
         raise ValueError("run number exceeds Android's versionCode limit")
+    build_number = str(build_number_int)
     if ref.startswith("refs/tags/v"):
         version = ref.removeprefix("refs/tags/v")
         if not VERSION_PATTERN.fullmatch(version):
@@ -22,7 +27,7 @@ def release_version(ref, run_number, event):
         channel = "stable"
     else:
         major, minor, _ = BASE_VERSION.split(".")
-        version = f"{major}.{minor}.{run_number}"
+        version = f"{major}.{minor}.{build_number}"
         tag = f"build-{version}"
         channel = "beta"
     publish = event == "push" and (
@@ -30,7 +35,7 @@ def release_version(ref, run_number, event):
     )
     return {
         "version": version,
-        "build_number": run_number,
+        "build_number": build_number,
         "tag": tag,
         "channel": channel,
         "publish": str(publish).lower(),

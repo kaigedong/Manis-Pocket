@@ -13,7 +13,7 @@ SPEC.loader.exec_module(MODULE)
 
 class ReleaseVersionTests(unittest.TestCase):
     def test_master_uses_workflow_run_number(self):
-        result = MODULE.release_version("refs/heads/master", "153", "push")
+        result = MODULE.release_version("refs/heads/master", "3", "push")
         self.assertEqual(result, {
             "version": "2.7.153",
             "build_number": "153",
@@ -23,17 +23,17 @@ class ReleaseVersionTests(unittest.TestCase):
         })
 
     def test_new_run_increments_version(self):
-        first = MODULE.release_version("refs/heads/master", "153", "push")
-        second = MODULE.release_version("refs/heads/master", "154", "push")
+        first = MODULE.release_version("refs/heads/master", "3", "push")
+        second = MODULE.release_version("refs/heads/master", "4", "push")
         self.assertEqual(second["version"], "2.7.154")
         self.assertNotEqual(first["tag"], second["tag"])
 
     def test_rerun_is_deterministic(self):
-        first = MODULE.release_version("refs/heads/master", "153", "push")
-        self.assertEqual(first, MODULE.release_version("refs/heads/master", "153", "push"))
+        first = MODULE.release_version("refs/heads/master", "3", "push")
+        self.assertEqual(first, MODULE.release_version("refs/heads/master", "3", "push"))
 
     def test_stable_tag_controls_display_version(self):
-        result = MODULE.release_version("refs/tags/v2.8.0", "154", "push")
+        result = MODULE.release_version("refs/tags/v2.8.0", "4", "push")
         self.assertEqual(result["version"], "2.8.0")
         self.assertEqual(result["tag"], "v2.8.0")
         self.assertEqual(result["channel"], "stable")
@@ -49,13 +49,13 @@ class ReleaseVersionTests(unittest.TestCase):
         ]
         for ref, event in cases:
             with self.subTest(ref=ref, event=event):
-                self.assertEqual(MODULE.release_version(ref, "154", event)["publish"], "false")
+                self.assertEqual(MODULE.release_version(ref, "4", event)["publish"], "false")
 
     def test_invalid_or_prerelease_stable_tags_fail(self):
         for ref in ["refs/tags/v2.8", "refs/tags/v2.8.0-beta", "refs/tags/v02.8.0",
                     "refs/tags/v2.8.0\npublish=true"]:
             with self.subTest(ref=ref), self.assertRaises(ValueError):
-                MODULE.release_version(ref, "154", "push")
+                MODULE.release_version(ref, "4", "push")
 
     def test_invalid_build_numbers_fail(self):
         for number in ["0", "-1", "001", "1.5", "154\npublish=true", "2100000001"]:
@@ -65,7 +65,7 @@ class ReleaseVersionTests(unittest.TestCase):
     def test_cli_emits_github_output_format(self):
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--ref", "refs/heads/master",
-             "--run-number", "153", "--event", "push"],
+             "--run-number", "3", "--event", "push"],
             check=True, capture_output=True, text=True,
         )
         self.assertEqual(result.stdout.splitlines(), [
@@ -76,7 +76,7 @@ class ReleaseVersionTests(unittest.TestCase):
     def test_invalid_cli_exits_without_outputs(self):
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--ref", "refs/tags/vinvalid",
-             "--run-number", "153", "--event", "push"],
+             "--run-number", "3", "--event", "push"],
             capture_output=True, text=True,
         )
         self.assertNotEqual(result.returncode, 0)

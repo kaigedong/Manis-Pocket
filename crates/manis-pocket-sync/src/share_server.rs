@@ -63,7 +63,7 @@ pub struct ScreenGrant {
 
 #[derive(Default)]
 struct CachedScreenFrame {
-    captured_at: Option<std::time::Instant>,
+    valid_until: Option<std::time::Instant>,
     jpeg_bytes: Vec<u8>,
 }
 
@@ -328,8 +328,8 @@ async fn handle_screen_request(
     let cached = {
         let guard = registry.screen_cache.read();
         if guard
-            .captured_at
-            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(120))
+            .valid_until
+            .is_some_and(|until| std::time::Instant::now() < until)
             && !guard.jpeg_bytes.is_empty()
         {
             Some(guard.jpeg_bytes.clone())
@@ -352,7 +352,8 @@ async fn handle_screen_request(
         };
         {
             let mut guard = registry.screen_cache.write();
-            guard.captured_at = Some(std::time::Instant::now());
+            guard.valid_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
             guard.jpeg_bytes.clone_from(&fresh);
         }
         fresh
@@ -1636,10 +1637,13 @@ mod tests {
                 expires_at: None,
                 revoked: false,
             });
-            // Seed a synthetic JPEG payload into the short frame cache so the test works headlessly.
+            // Seed a synthetic JPEG payload into the frame cache with a generous
+            // test TTL so slow CI runners (e.g. Windows) never expire the fixture
+            // and fall back to capturing a live desktop screenshot mid-test.
             {
                 let mut cache = registry.screen_cache.write();
-                cache.captured_at = Some(std::time::Instant::now());
+                cache.valid_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
                 cache.jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
             }
 

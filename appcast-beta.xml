@@ -6,11 +6,11 @@
     <description>Manis Pocket beta updates.</description>
     <language>en</language>
     <item>
-      <title>Manis Pocket Beta 2.7.157</title>
-      <description>Manis Pocket Beta 2.7.157.</description>
-      <pubDate>Wed, 02 Dec 2026 06:08:31 GMT</pubDate>
+      <title>Manis Pocket Beta 2.7.158</title>
+      <description>Manis Pocket Beta 2.7.158.</description>
+      <pubDate>Wed, 02 Dec 2026 06:57:45 GMT</pubDate>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <enclosure url="https://github.com/kaigedong/Manis-Pocket/releases/download/build-2.7.157/ManisPocket.app.zip" sparkle:version="157" sparkle:shortVersionString="2.7.157" length="14626574" type="application/octet-stream" />
+      <enclosure url="https://github.com/kaigedong/Manis-Pocket/releases/download/build-2.7.158/ManisPocket.app.zip" sparkle:version="158" sparkle:shortVersionString="2.7.158" length="14632736" type="application/octet-stream" />
     </item>
   </channel>
 </rss>

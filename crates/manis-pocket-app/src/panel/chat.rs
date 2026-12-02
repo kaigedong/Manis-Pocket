@@ -27,15 +27,20 @@ use crate::gpui::{
 };
 use crate::panel::HistoryPanel;
 use crate::panel::tabs::{
-    ACCENT_BLUE, DeviceSnapshot, HEADER_STRIP_BG, INK_MUTED, INK_PRIMARY, INK_SUBTLE, ONLINE_GREEN,
-    PanelTab,
+    ACCENT_BLUE, CANVAS_BG, DeviceSnapshot, HEADER_STRIP_BG, INK_MUTED, INK_PRIMARY, INK_SUBTLE,
+    ONLINE_GREEN, PanelTab, TRACK_BG, UNREAD_RED,
 };
 use crate::peers::PairedPeer;
 use crate::settings::Settings;
 use crate::{h_flex, v_flex};
 
 const WARN_AMBER: u32 = 0xD97706;
-const UNREAD_RED: u32 = 0xFF3B30;
+const TILE_EMERALD: u32 = 0x10B981;
+const TILE_AMBER: u32 = 0xF59E0B;
+const TILE_INDIGO: u32 = 0x6366F1;
+const TILE_TEAL: u32 = 0x0D9488;
+/// Gap (5 minutes) that inserts a centered WeChat-style timestamp divider in the timeline.
+const TIME_CLUSTER_GAP_MS: i64 = 5 * 60 * 1000;
 
 /// Expandable tray below the WeChat composer inside an active chat room.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -226,25 +231,28 @@ fn render_contact_list_view(
     props: &ChatViewProps<'_>,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
-    let mut root = v_flex().size_full().bg(gpui::white()).overflow_hidden();
+    let mut root = v_flex()
+        .size_full()
+        .bg(gpui::rgb(CANVAS_BG))
+        .overflow_hidden();
 
     let total_friends = props.snapshot.paired.len();
     let online_friends = props.snapshot.online_count();
     let subtitle = if total_friends == 0 {
         "尚未添加好友设备".to_string()
     } else {
-        format!("已添加 {total_friends} 台 · 在线 {online_friends} 台")
+        format!("在线 {online_friends} / 共 {total_friends} 台")
     };
 
-    // 1. WeChat-style top bar with `+ 拉群`.
+    // 1. Clean white top bar with `+ 拉群`.
     let mut header = h_flex()
         .w_full()
-        .px_3p5()
-        .py_2()
+        .px_4()
+        .py_2p5()
         .gap_2()
         .items_center()
         .justify_between()
-        .bg(gpui::rgb(0xFBFBFD))
+        .bg(gpui::white())
         .border_b_1()
         .border_color(gpui::black().opacity(0.06))
         .child(
@@ -253,7 +261,7 @@ fn render_contact_list_view(
                 .items_baseline()
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(13.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(gpui::rgb(INK_PRIMARY))
                         .child("好友与设备"),
@@ -269,12 +277,14 @@ fn render_contact_list_view(
     if !props.snapshot.paired.is_empty() {
         let active = props.creating_group;
         header = header.child(
-            div()
+            h_flex()
                 .id("chat-new-group-btn")
                 .flex_shrink_0()
                 .px_2p5()
                 .py_1()
-                .rounded(px(7.0))
+                .gap_1()
+                .items_center()
+                .rounded(px(8.0))
                 .cursor_pointer()
                 .text_size(px(11.5))
                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -295,7 +305,8 @@ fn render_contact_list_view(
                         gpui::rgb(ACCENT_BLUE).opacity(0.16)
                     })
                 })
-                .child(if active { "收起" } else { "+ 拉群" })
+                .child(Icon::new(if active { IconName::X } else { IconName::Users }).xsmall())
+                .child(if active { "收起" } else { "拉群" })
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_group_creator(window, cx);
                 })),
@@ -315,19 +326,21 @@ fn render_contact_list_view(
     {
         root = root.child(
             div()
-                .w_full()
-                .px_3p5()
-                .py_1p5()
-                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.06))
-                .border_b_1()
-                .border_color(gpui::black().opacity(0.06))
+                .mx_3()
+                .mt_2p5()
+                .px_3()
+                .py_2()
+                .rounded(px(10.0))
+                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.08))
+                .border_1()
+                .border_color(gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.18))
                 .text_size(px(11.5))
                 .text_color(gpui::rgb(INK_PRIMARY))
                 .child(SharedString::from(hint.to_string())),
         );
     }
 
-    // 4. Vertical WeChat contact/conversation list or empty state.
+    // 4. Inset-grouped white card holding the WeChat friend/conversation list.
     let rows = build_contact_rows(
         props.snapshot,
         props.conversations,
@@ -344,12 +357,33 @@ fn render_contact_list_view(
             .flex_1()
             .min_h(px(0.0))
             .w_full()
+            .px_3()
+            .py_3()
             .overflow_y_scroll()
             .track_scroll(props.chat_list_scroll_handle);
 
-        for row in rows {
-            scroller = scroller.child(render_contact_row(row, cx));
+        let mut card = v_flex()
+            .w_full()
+            .rounded(px(13.0))
+            .bg(gpui::white())
+            .border_1()
+            .border_color(gpui::black().opacity(0.06))
+            .shadow_xs()
+            .overflow_hidden();
+
+        for (idx, row) in rows.into_iter().enumerate() {
+            if idx > 0 {
+                card = card.child(
+                    div()
+                        .ml(px(68.0))
+                        .h(px(1.0))
+                        .bg(gpui::black().opacity(0.055)),
+                );
+            }
+            card = card.child(render_contact_row(row, cx));
         }
+
+        scroller = scroller.child(card);
         root = root.child(scroller);
     }
 
@@ -362,9 +396,16 @@ fn render_contact_row(row: ContactRow, cx: &mut gpui::Context<HistoryPanel>) -> 
     let avatar_bg = if is_group {
         gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.12)
     } else if row.is_online {
-        gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.13)
+        gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.12)
     } else {
-        gpui::black().opacity(0.05)
+        gpui::black().opacity(0.045)
+    };
+    let avatar_border = if is_group {
+        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.18)
+    } else if row.is_online {
+        gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.22)
+    } else {
+        gpui::black().opacity(0.06)
     };
     let avatar_fg = if is_group {
         gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
@@ -380,9 +421,11 @@ fn render_contact_row(row: ContactRow, cx: &mut gpui::Context<HistoryPanel>) -> 
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .size(px(40.0))
-        .rounded(px(10.0))
+        .size(px(42.0))
+        .rounded(px(11.0))
         .bg(avatar_bg)
+        .border_1()
+        .border_color(avatar_border)
         .text_color(avatar_fg)
         .child(Icon::new(if is_group {
             IconName::Users
@@ -395,7 +438,7 @@ fn render_contact_row(row: ContactRow, cx: &mut gpui::Context<HistoryPanel>) -> 
                 .right(px(-2.0))
                 .bottom(px(-2.0))
                 .size(px(11.0))
-                .rounded(px(6.0))
+                .rounded_full()
                 .bg(if row.is_online {
                     gpui::rgb(ONLINE_GREEN)
                 } else {
@@ -429,7 +472,7 @@ fn render_contact_row(row: ContactRow, cx: &mut gpui::Context<HistoryPanel>) -> 
     } else {
         (
             "自用".to_string(),
-            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.12),
+            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.11),
             gpui::Hsla::from(gpui::rgb(0x1B7F37)),
         )
     };
@@ -437,8 +480,8 @@ fn render_contact_row(row: ContactRow, cx: &mut gpui::Context<HistoryPanel>) -> 
         div()
             .flex_shrink_0()
             .px_1p5()
-            .py_0p5()
-            .rounded(px(4.0))
+            .py(px(1.0))
+            .rounded(px(5.0))
             .bg(tag_bg)
             .text_size(px(10.0))
             .font_weight(gpui::FontWeight::MEDIUM)
@@ -451,12 +494,12 @@ fn render_contact_row(row: ContactRow, cx: &mut gpui::Context<HistoryPanel>) -> 
             div()
                 .flex_shrink_0()
                 .px_1p5()
-                .py_0p5()
-                .rounded(px(4.0))
-                .bg(gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.14))
+                .py(px(1.0))
+                .rounded(px(5.0))
+                .bg(gpui::Hsla::from(gpui::rgb(TILE_TEAL)).opacity(0.14))
                 .text_size(px(10.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(gpui::rgb(0x1B7F37))
+                .text_color(gpui::rgb(TILE_TEAL))
                 .child(SharedString::from(format!("键鼠 {}", edge.label()))),
         );
     }
@@ -466,8 +509,8 @@ fn render_contact_row(row: ContactRow, cx: &mut gpui::Context<HistoryPanel>) -> 
             div()
                 .flex_shrink_0()
                 .px_1p5()
-                .py_0p5()
-                .rounded(px(4.0))
+                .py(px(1.0))
+                .rounded(px(5.0))
                 .bg(gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.12))
                 .text_size(px(10.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -496,8 +539,8 @@ fn render_contact_row(row: ContactRow, cx: &mut gpui::Context<HistoryPanel>) -> 
             div()
                 .min_w(px(18.0))
                 .px_1p5()
-                .py_0p5()
-                .rounded(px(9.0))
+                .py(px(1.0))
+                .rounded_full()
                 .bg(gpui::rgb(UNREAD_RED))
                 .text_size(px(10.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -511,7 +554,7 @@ fn render_contact_row(row: ContactRow, cx: &mut gpui::Context<HistoryPanel>) -> 
     } else {
         right_col = right_col.child(
             div()
-                .text_color(gpui::rgb(INK_SUBTLE).opacity(0.75))
+                .text_color(gpui::rgb(INK_SUBTLE).opacity(0.65))
                 .child(Icon::new(IconName::ChevronRight).xsmall()),
         );
     }
@@ -524,13 +567,11 @@ fn render_contact_row(row: ContactRow, cx: &mut gpui::Context<HistoryPanel>) -> 
         .id(SharedString::from(format!("chat-contact-{}", row.key)))
         .w_full()
         .px_3p5()
-        .py_2p5()
+        .py_3()
         .gap_3()
         .items_center()
         .cursor_pointer()
-        .border_b_1()
-        .border_color(gpui::black().opacity(0.055))
-        .hover(|s| s.bg(gpui::black().opacity(0.03)))
+        .hover(|s| s.bg(gpui::black().opacity(0.025)))
         .child(avatar)
         .child(
             v_flex()
@@ -855,14 +896,61 @@ fn render_chat_room_header(
         );
     }
 
+    let is_group = conv.kind == ConversationKind::Group;
+    let mini_avatar = div()
+        .relative()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size(px(30.0))
+        .rounded(px(8.0))
+        .bg(if is_group {
+            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.12)
+        } else if online {
+            gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.12)
+        } else {
+            gpui::black().opacity(0.05)
+        })
+        .text_color(if is_group {
+            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+        } else if online {
+            gpui::Hsla::from(gpui::rgb(0x1B7F37))
+        } else {
+            gpui::Hsla::from(gpui::rgb(INK_MUTED))
+        })
+        .child(
+            Icon::new(if is_group {
+                IconName::Users
+            } else {
+                IconName::Monitor
+            })
+            .xsmall(),
+        )
+        .child(
+            div()
+                .absolute()
+                .right(px(-1.5))
+                .bottom(px(-1.5))
+                .size(px(9.0))
+                .rounded_full()
+                .bg(if online {
+                    gpui::rgb(ONLINE_GREEN)
+                } else {
+                    gpui::rgb(0xC7C7CC)
+                })
+                .border_2()
+                .border_color(gpui::white()),
+        );
+
     h_flex()
         .w_full()
-        .px_3()
+        .px_2p5()
         .py_2()
         .gap_2()
         .items_center()
         .justify_between()
-        .bg(gpui::rgb(0xFBFBFD))
+        .bg(gpui::white())
         .border_b_1()
         .border_color(gpui::black().opacity(0.06))
         .child(
@@ -872,47 +960,37 @@ fn render_chat_room_header(
                 .gap_2()
                 .items_center()
                 .child(
-                    div()
+                    h_flex()
                         .id("chat-back-to-list")
                         .flex_shrink_0()
-                        .px_2()
+                        .px_1p5()
                         .py_1()
-                        .rounded(px(6.0))
+                        .gap_0p5()
+                        .items_center()
+                        .rounded(px(7.0))
                         .cursor_pointer()
-                        .bg(gpui::black().opacity(0.045))
-                        .hover(|s| {
-                            s.bg(gpui::black().opacity(0.09))
-                                .text_color(gpui::rgb(INK_PRIMARY))
-                        })
-                        .text_size(px(12.0))
+                        .hover(|s| s.bg(gpui::rgb(ACCENT_BLUE).opacity(0.09)))
+                        .text_size(px(12.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(gpui::rgb(INK_MUTED))
-                        .child("‹ 返回")
+                        .text_color(gpui::rgb(ACCENT_BLUE))
+                        .child(Icon::new(IconName::ChevronLeft).small())
+                        .child("返回")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.back_to_chat_list(cx);
                         })),
                 )
+                .child(mini_avatar)
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w(px(0.0))
                         .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(div().size(px(7.0)).rounded(px(4.0)).bg(if online {
-                                    gpui::rgb(ONLINE_GREEN)
-                                } else {
-                                    gpui::rgb(INK_SUBTLE).opacity(0.45)
-                                }))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(13.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(gpui::rgb(INK_PRIMARY))
-                                        .child(SharedString::from(conv.title.clone())),
-                                ),
+                            div()
+                                .truncate()
+                                .text_size(px(13.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(INK_PRIMARY))
+                                .child(SharedString::from(conv.title.clone())),
                         )
                         .child(
                             div()
@@ -940,8 +1018,9 @@ fn render_message_list(
         .min_h(px(0.0))
         .w_full()
         .px_3p5()
-        .py_3()
-        .gap_2p5()
+        .py_3p5()
+        .gap_2()
+        .bg(gpui::rgb(CANVAS_BG))
         .overflow_y_scroll()
         .track_scroll(scroll_handle);
 
@@ -949,26 +1028,73 @@ fn render_message_list(
         scroller = scroller.justify_center().items_center().child(
             v_flex()
                 .items_center()
-                .gap_1p5()
+                .gap_2()
+                .px_5()
                 .py_6()
+                .rounded(px(14.0))
+                .bg(gpui::white().opacity(0.75))
+                .border_1()
+                .border_color(gpui::black().opacity(0.05))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(36.0))
+                        .rounded(px(10.0))
+                        .bg(gpui::rgb(ACCENT_BLUE).opacity(0.10))
+                        .text_color(gpui::rgb(ACCENT_BLUE))
+                        .child(Icon::new(IconName::MessageCircle).small()),
+                )
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(gpui::rgb(INK_PRIMARY))
                         .child(SharedString::from(format!("开始和「{}」对话", conv.title))),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .text_color(gpui::rgb(INK_SUBTLE))
-                        .child("点击下方「+」即可发图片、传文件、共享目录、屏幕共享或键鼠控制"),
+                        .text_size(px(11.5))
+                        .text_color(gpui::rgb(INK_MUTED))
+                        .child("点击下方「+」发图片、传文件、共享目录、屏幕共享或键鼠控制"),
                 ),
         );
     } else {
         let is_group = conv.kind == ConversationKind::Group;
-        for msg in messages {
-            scroller = scroller.child(render_message_bubble(msg, file_shares, is_group, cx));
+        let mut last_cluster_ts: Option<i64> = None;
+        for (idx, msg) in messages.iter().enumerate() {
+            let show_time_divider = match last_cluster_ts {
+                None => true,
+                Some(prev) => (msg.created_at - prev).abs() >= TIME_CLUSTER_GAP_MS,
+            };
+            if show_time_divider {
+                let time_label = format_chat_time(msg.created_at);
+                if !time_label.is_empty() {
+                    scroller = scroller.child(
+                        h_flex().w_full().py_1().justify_center().child(
+                            div()
+                                .px_2p5()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(gpui::black().opacity(0.055))
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(gpui::rgb(INK_MUTED))
+                                .child(SharedString::from(time_label)),
+                        ),
+                    );
+                }
+                last_cluster_ts = Some(msg.created_at);
+            }
+            let is_last_outgoing = msg.is_outgoing && idx + 1 == messages.len();
+            scroller = scroller.child(render_message_bubble(
+                msg,
+                file_shares,
+                is_group,
+                is_last_outgoing,
+                cx,
+            ));
         }
     }
 
@@ -979,12 +1105,12 @@ fn render_message_bubble(
     msg: &ChatMessage,
     file_shares: &[FileShare],
     show_sender_name: bool,
+    show_delivery_meta: bool,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
     let outgoing = msg.is_outgoing;
-    let time_str = format_chat_time(msg.created_at);
 
-    let mut column = v_flex().max_w(px(360.0)).gap_1().items_start();
+    let mut column = v_flex().max_w(px(336.0)).gap_1().items_start();
     if outgoing {
         column = column.items_end();
     }
@@ -992,32 +1118,44 @@ fn render_message_bubble(
     if !outgoing && show_sender_name && !msg.sender_name.trim().is_empty() {
         column = column.child(
             div()
-                .px_1()
+                .px_1p5()
                 .text_size(px(10.5))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(gpui::rgb(INK_SUBTLE))
+                .text_color(gpui::rgb(INK_MUTED))
                 .child(SharedString::from(msg.sender_name.clone())),
         );
     }
 
     let bubble = match msg.kind {
-        MessageKind::Text => div()
-            .px_3()
-            .py_2()
-            .rounded(px(12.0))
-            .bg(if outgoing {
-                gpui::rgb(ACCENT_BLUE)
+        MessageKind::Text => {
+            if outgoing {
+                div()
+                    .px_3p5()
+                    .py_2()
+                    .rounded(px(16.0))
+                    .rounded_br(px(4.0))
+                    .bg(gpui::rgb(ACCENT_BLUE))
+                    .shadow_xs()
+                    .text_size(px(13.0))
+                    .text_color(gpui::white())
+                    .child(SharedString::from(msg.body.clone()))
+                    .into_any_element()
             } else {
-                gpui::rgb(0xF2F2F4)
-            })
-            .text_size(px(13.0))
-            .text_color(if outgoing {
-                gpui::white()
-            } else {
-                gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
-            })
-            .child(SharedString::from(msg.body.clone()))
-            .into_any_element(),
+                div()
+                    .px_3p5()
+                    .py_2()
+                    .rounded(px(16.0))
+                    .rounded_bl(px(4.0))
+                    .bg(gpui::white())
+                    .border_1()
+                    .border_color(gpui::black().opacity(0.06))
+                    .shadow_xs()
+                    .text_size(px(13.0))
+                    .text_color(gpui::rgb(INK_PRIMARY))
+                    .child(SharedString::from(msg.body.clone()))
+                    .into_any_element()
+            }
+        }
         MessageKind::Image => render_image_bubble(msg, outgoing, cx),
         MessageKind::FileCopy => render_file_card(msg, outgoing, cx),
         MessageKind::FileShare => {
@@ -1031,18 +1169,24 @@ fn render_message_bubble(
 
     column = column.child(bubble);
 
-    let meta_text = if outgoing {
-        format!("{time_str} · {}", delivery_label(&msg.delivery_state))
-    } else {
-        time_str
-    };
-    column = column.child(
-        div()
-            .px_1()
-            .text_size(px(10.0))
-            .text_color(gpui::rgb(INK_SUBTLE))
-            .child(SharedString::from(meta_text)),
-    );
+    if outgoing && (show_delivery_meta || msg.delivery_state != "delivered") {
+        let delivered = msg.delivery_state == "delivered";
+        let failed = msg.delivery_state == "failed";
+        column = column.child(
+            h_flex()
+                .px_1()
+                .gap_1()
+                .items_center()
+                .text_size(px(10.0))
+                .text_color(if failed {
+                    gpui::rgb(UNREAD_RED)
+                } else {
+                    gpui::rgb(INK_SUBTLE)
+                })
+                .children(delivered.then(|| Icon::new(IconName::CheckCheck).xsmall()))
+                .child(delivery_label(&msg.delivery_state)),
+        );
+    }
 
     let mut row = h_flex().w_full();
     if outgoing {
@@ -1069,12 +1213,16 @@ fn render_image_bubble(
     let mut card = v_flex()
         .p_1p5()
         .gap_1p5()
-        .rounded(px(12.0))
+        .rounded(px(14.0))
+        .shadow_xs()
         .bg(if outgoing {
-            gpui::rgb(ACCENT_BLUE)
+            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
         } else {
-            gpui::rgb(0xF2F2F4)
+            gpui::white()
         });
+    if !outgoing {
+        card = card.border_1().border_color(gpui::black().opacity(0.06));
+    }
 
     if let Some(path) = local_path.clone()
         && exists
@@ -1133,21 +1281,18 @@ fn render_file_card(
     let in_flight = matches!(state, "sending" | "receiving");
 
     let mut card = v_flex()
-        .w(px(250.0))
-        .p_2p5()
+        .w(px(256.0))
+        .p_3()
         .gap_2()
-        .rounded(px(11.0))
+        .rounded(px(13.0))
+        .shadow_xs()
         .border_1()
         .border_color(if outgoing {
-            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.25)
+            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.22)
         } else {
-            gpui::black().opacity(0.08)
+            gpui::black().opacity(0.06)
         })
-        .bg(if outgoing {
-            gpui::rgb(ACCENT_BLUE).opacity(0.08)
-        } else {
-            gpui::rgb(0xF8F8FA)
-        });
+        .bg(gpui::white());
 
     card = card.child(
         h_flex()
@@ -1303,24 +1448,23 @@ fn render_share_card(
     };
 
     let mut card = v_flex()
-        .w(px(268.0))
-        .p_2p5()
+        .w(px(274.0))
+        .p_3()
         .gap_2()
-        .rounded(px(11.0))
+        .rounded(px(13.0))
+        .shadow_xs()
         .border_1()
         .border_color(if !active {
-            gpui::black().opacity(0.07)
+            gpui::black().opacity(0.06)
         } else if outgoing {
-            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.26)
+            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.24)
         } else {
             gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.24)
         })
         .bg(if !active {
-            gpui::Hsla::from(gpui::rgb(0xF6F6F8))
-        } else if outgoing {
-            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.06)
+            gpui::white().opacity(0.80)
         } else {
-            gpui::Hsla::from(gpui::rgb(0xF8FBF9))
+            gpui::white()
         });
 
     card = card.child(
@@ -1478,9 +1622,9 @@ fn share_action_chip(
 ) -> AnyElement {
     let mut chip = div()
         .id(SharedString::from(id))
-        .px_2()
-        .py_0p5()
-        .rounded(px(5.0))
+        .px_2p5()
+        .py_1()
+        .rounded(px(7.0))
         .text_size(px(11.0))
         .font_weight(gpui::FontWeight::MEDIUM)
         .cursor_pointer()
@@ -1494,7 +1638,7 @@ fn share_action_chip(
     } else {
         chip.bg(gpui::white())
             .border_1()
-            .border_color(gpui::black().opacity(0.10))
+            .border_color(gpui::black().opacity(0.09))
             .text_color(gpui::rgb(INK_PRIMARY))
             .hover(|s| s.bg(gpui::black().opacity(0.04)))
     };
@@ -1517,9 +1661,9 @@ fn render_wechat_composer(
 ) -> AnyElement {
     let mut wrap = v_flex()
         .w_full()
-        .bg(gpui::rgb(0xFBFBFD))
+        .bg(gpui::white())
         .border_t_1()
-        .border_color(gpui::black().opacity(0.06));
+        .border_color(gpui::black().opacity(0.07));
 
     if let Some(hint) = status_hint
         && !hint.is_empty()
@@ -1527,9 +1671,9 @@ fn render_wechat_composer(
         wrap = wrap.child(
             div()
                 .w_full()
-                .px_3()
+                .px_3p5()
                 .py_1p5()
-                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.06))
+                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.065))
                 .border_b_1()
                 .border_color(gpui::black().opacity(0.05))
                 .text_size(px(11.0))
@@ -1538,48 +1682,47 @@ fn render_wechat_composer(
         );
     }
 
-    // 1. Primary WeChat input row: [ Input ] [ + ] [ 发送 ]
+    // 1. Refined macOS/WeChat pill composer bar: [ Pill Input ] [ (+) ] [ 发送 ]
     let plus_active = chat_panel != ChatComposerPanel::None;
     wrap = wrap.child(
         h_flex()
             .w_full()
             .px_3()
-            .py_2()
-            .gap_1p5()
+            .py_2p5()
+            .gap_2()
             .items_center()
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .px_2p5()
+                    .px_3p5()
                     .py_1()
-                    .rounded(px(8.0))
-                    .bg(gpui::white())
+                    .rounded(px(18.0))
+                    .bg(gpui::rgb(CANVAS_BG))
                     .border_1()
-                    .border_color(gpui::black().opacity(0.10))
+                    .border_color(gpui::black().opacity(0.07))
                     .child(Input::new(chat_input).appearance(false)),
             )
             .child(
                 div()
                     .id("chat-plus-drawer-btn")
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .size(px(30.0))
-                    .rounded(px(8.0))
+                    .size(px(32.0))
+                    .rounded_full()
                     .bg(if plus_active {
                         gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
                     } else {
-                        gpui::white()
+                        gpui::rgb(CANVAS_BG).into()
                     })
                     .border_1()
                     .border_color(if plus_active {
                         gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
                     } else {
-                        gpui::black().opacity(0.12)
+                        gpui::black().opacity(0.08)
                     })
-                    .text_size(px(17.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(if plus_active {
                         gpui::white()
                     } else {
@@ -1590,7 +1733,7 @@ fn render_wechat_composer(
                         if plus_active {
                             s.opacity(0.90)
                         } else {
-                            s.bg(gpui::black().opacity(0.04))
+                            s.bg(gpui::black().opacity(0.07))
                         }
                     })
                     .tooltip(|window, cx| {
@@ -1599,18 +1742,30 @@ fn render_wechat_composer(
                         )
                         .build(window, cx)
                     })
-                    .child(if plus_active { "×" } else { "+" })
+                    .child(
+                        Icon::new(if plus_active {
+                            IconName::X
+                        } else {
+                            IconName::Plus
+                        })
+                        .small(),
+                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_chat_more_panel(cx);
                     })),
             )
             .child(
-                div()
+                h_flex()
                     .id("chat-send-btn")
-                    .px_3()
-                    .py_1p5()
-                    .rounded(px(8.0))
+                    .flex_shrink_0()
+                    .h(px(32.0))
+                    .px_3p5()
+                    .gap_1()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
                     .bg(gpui::rgb(ACCENT_BLUE))
+                    .shadow_xs()
                     .text_size(px(12.5))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(gpui::white())
@@ -1673,27 +1828,28 @@ fn render_wechat_more_grid(
 
     let screen_peer_id = remote_peer.map(|p| p.peer_id.clone());
     let share_label = if active_shares > 0 {
-        format!("文件共享({active_shares})")
+        format!("共享({active_shares})")
     } else {
         "文件共享".to_string()
     };
     let kvm_label = if kvm_status.running && is_self_device {
-        "键鼠·运行中".to_string()
+        "键鼠·运行".to_string()
     } else {
         "键鼠控制".to_string()
     };
 
     h_flex()
         .w_full()
-        .px_3()
-        .py_3()
+        .px_3p5()
+        .py_3p5()
         .gap_2()
-        .bg(gpui::rgb(HEADER_STRIP_BG))
+        .bg(gpui::rgb(CANVAS_BG))
         .border_t_1()
         .border_color(gpui::black().opacity(0.06))
         .child(wechat_action_tile(
             "wechat-act-image",
-            IconName::FolderOpen,
+            IconName::Image,
+            TILE_EMERALD,
             "发图片".to_string(),
             true,
             false,
@@ -1704,7 +1860,8 @@ fn render_wechat_more_grid(
         ))
         .child(wechat_action_tile(
             "wechat-act-file",
-            IconName::FolderOpen,
+            IconName::FileText,
+            TILE_AMBER,
             "发文件".to_string(),
             true,
             false,
@@ -1716,6 +1873,7 @@ fn render_wechat_more_grid(
         .child(wechat_action_tile(
             "wechat-act-share",
             IconName::FolderSync,
+            ACCENT_BLUE,
             share_label,
             true,
             active_shares > 0,
@@ -1726,7 +1884,8 @@ fn render_wechat_more_grid(
         ))
         .child(wechat_action_tile(
             "wechat-act-screen",
-            IconName::Monitor,
+            IconName::Cast,
+            TILE_INDIGO,
             "屏幕共享".to_string(),
             is_self_device && peer_online,
             false,
@@ -1748,6 +1907,7 @@ fn render_wechat_more_grid(
         .child(wechat_action_tile(
             "wechat-act-kvm",
             IconName::Keyboard,
+            TILE_TEAL,
             kvm_label,
             is_self_device,
             kvm_status.running && is_self_device,
@@ -1771,6 +1931,7 @@ fn render_wechat_more_grid(
 fn wechat_action_tile(
     id: &'static str,
     icon: IconName,
+    accent: u32,
     label: String,
     enabled: bool,
     highlighted: bool,
@@ -1778,19 +1939,55 @@ fn wechat_action_tile(
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let icon_bg = if highlighted {
-        gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.15)
+        gpui::Hsla::from(gpui::rgb(accent)).opacity(0.14)
     } else if enabled {
         gpui::white()
     } else {
-        gpui::black().opacity(0.03)
+        gpui::white().opacity(0.65)
     };
-    let icon_fg = if highlighted {
-        gpui::Hsla::from(gpui::rgb(0x1B7F37))
-    } else if enabled {
-        gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
+    let icon_fg = if enabled || highlighted {
+        gpui::Hsla::from(gpui::rgb(accent))
     } else {
-        gpui::Hsla::from(gpui::rgb(INK_SUBTLE)).opacity(0.6)
+        gpui::Hsla::from(gpui::rgb(INK_SUBTLE)).opacity(0.55)
     };
+
+    let mut tile_box = div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(48.0))
+        .rounded(px(14.0))
+        .bg(icon_bg)
+        .border_1()
+        .border_color(if highlighted {
+            gpui::Hsla::from(gpui::rgb(accent)).opacity(0.35)
+        } else {
+            gpui::black().opacity(0.06)
+        })
+        .shadow_xs()
+        .text_color(icon_fg)
+        .hover(|s| {
+            if enabled {
+                s.bg(gpui::Hsla::from(gpui::rgb(accent)).opacity(0.10))
+                    .border_color(gpui::Hsla::from(gpui::rgb(accent)).opacity(0.30))
+            } else {
+                s
+            }
+        })
+        .child(Icon::new(icon));
+
+    if highlighted {
+        tile_box = tile_box.child(
+            div()
+                .absolute()
+                .top(px(5.0))
+                .right(px(5.0))
+                .size(px(7.0))
+                .rounded_full()
+                .bg(gpui::rgb(ONLINE_GREEN)),
+        );
+    }
 
     v_flex()
         .id(id)
@@ -1802,35 +1999,11 @@ fn wechat_action_tile(
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
         })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(40.0))
-                .rounded(px(11.0))
-                .bg(icon_bg)
-                .border_1()
-                .border_color(if highlighted {
-                    gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.35)
-                } else {
-                    gpui::black().opacity(0.08)
-                })
-                .text_color(icon_fg)
-                .hover(|s| {
-                    if enabled {
-                        s.bg(gpui::rgb(ACCENT_BLUE).opacity(0.08))
-                            .border_color(gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.3))
-                    } else {
-                        s
-                    }
-                })
-                .child(Icon::new(icon).small()),
-        )
+        .child(tile_box)
         .child(
             div()
                 .truncate()
-                .text_size(px(10.5))
+                .text_size(px(11.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if enabled {
                     gpui::rgb(INK_PRIMARY)
@@ -1859,14 +2032,15 @@ fn render_inline_file_share_panel(
         .map(|p| format!("HTTP/WebDAV :{p}"))
         .unwrap_or_else(|| "HTTP/WebDAV".to_string());
 
-    let mut panel = v_flex()
+    let mut card = v_flex()
         .w_full()
-        .px_3()
-        .py_2p5()
-        .gap_2()
-        .bg(gpui::rgb(HEADER_STRIP_BG))
-        .border_t_1()
+        .p_3()
+        .gap_2p5()
+        .rounded(px(13.0))
+        .bg(gpui::white())
+        .border_1()
         .border_color(gpui::black().opacity(0.06))
+        .shadow_xs()
         .child(
             h_flex()
                 .w_full()
@@ -1878,10 +2052,21 @@ fn render_inline_file_share_panel(
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(22.0))
+                                .rounded(px(6.0))
+                                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.12))
+                                .text_color(gpui::rgb(ACCENT_BLUE))
+                                .child(Icon::new(IconName::FolderSync).xsmall()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(gpui::rgb(INK_PRIMARY))
-                                .child("文件共享（免下载）"),
+                                .child("文件共享"),
                         )
                         .child(
                             div()
@@ -1907,40 +2092,30 @@ fn render_inline_file_share_panel(
                 .gap_2()
                 .child(
                     h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(gpui::rgb(INK_MUTED))
-                                .child("权限："),
-                        )
+                        .p(px(2.5))
+                        .gap(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(gpui::rgb(TRACK_BG))
                         .child(
                             div()
                                 .id("share-mode-ro")
                                 .px_2()
-                                .py_0p5()
-                                .rounded(px(5.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
                                 .cursor_pointer()
                                 .text_size(px(11.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .bg(if !is_rw {
-                                    gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.14)
-                                } else {
                                     gpui::white()
+                                } else {
+                                    gpui::transparent_black()
                                 })
                                 .text_color(if !is_rw {
-                                    gpui::rgb(ONLINE_GREEN)
+                                    gpui::rgb(0x1B7F37)
                                 } else {
                                     gpui::rgb(INK_MUTED)
                                 })
-                                .border_1()
-                                .border_color(if !is_rw {
-                                    gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.32)
-                                } else {
-                                    gpui::black().opacity(0.08)
-                                })
-                                .child("只读（推荐）")
+                                .child("只读")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.set_share_draft_mode(ShareAccessMode::ReadOnly, cx);
                                 })),
@@ -1949,26 +2124,20 @@ fn render_inline_file_share_panel(
                             div()
                                 .id("share-mode-rw")
                                 .px_2()
-                                .py_0p5()
-                                .rounded(px(5.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
                                 .cursor_pointer()
                                 .text_size(px(11.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .bg(if is_rw {
-                                    gpui::Hsla::from(gpui::rgb(WARN_AMBER)).opacity(0.16)
-                                } else {
                                     gpui::white()
+                                } else {
+                                    gpui::transparent_black()
                                 })
                                 .text_color(if is_rw {
                                     gpui::rgb(WARN_AMBER)
                                 } else {
                                     gpui::rgb(INK_MUTED)
-                                })
-                                .border_1()
-                                .border_color(if is_rw {
-                                    gpui::Hsla::from(gpui::rgb(WARN_AMBER)).opacity(0.35)
-                                } else {
-                                    gpui::black().opacity(0.08)
                                 })
                                 .child("可读写")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2109,10 +2278,18 @@ fn render_inline_file_share_panel(
                     .child(row_actions),
             );
         }
-        panel = panel.child(list);
+        card = card.child(list);
     }
 
-    panel.into_any_element()
+    div()
+        .w_full()
+        .px_3()
+        .py_2p5()
+        .bg(gpui::rgb(CANVAS_BG))
+        .border_t_1()
+        .border_color(gpui::black().opacity(0.06))
+        .child(card)
+        .into_any_element()
 }
 
 fn render_inline_kvm_panel(
@@ -2126,26 +2303,27 @@ fn render_inline_kvm_panel(
 
     let (status_label, status_bg, status_fg) = if kvm_status.running {
         (
-            format!("运行中 · :{port} · {} 台", kvm_status.active_peers),
+            format!("运行中 :{port}"),
             gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.14),
             gpui::Hsla::from(gpui::rgb(0x1B7F37)),
         )
     } else {
         (
-            format!("已内置 · :{port}"),
+            format!("已就绪 :{port}"),
             gpui::black().opacity(0.05),
             gpui::Hsla::from(gpui::rgb(INK_MUTED)),
         )
     };
 
-    let mut panel = v_flex()
+    let mut card = v_flex()
         .w_full()
-        .px_3()
-        .py_2p5()
-        .gap_2()
-        .bg(gpui::rgb(HEADER_STRIP_BG))
-        .border_t_1()
+        .p_3()
+        .gap_2p5()
+        .rounded(px(13.0))
+        .bg(gpui::white())
+        .border_1()
         .border_color(gpui::black().opacity(0.06))
+        .shadow_xs()
         .child(
             h_flex()
                 .w_full()
@@ -2158,16 +2336,27 @@ fn render_inline_kvm_panel(
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(22.0))
+                                .rounded(px(6.0))
+                                .bg(gpui::rgb(TILE_TEAL).opacity(0.13))
+                                .text_color(gpui::rgb(TILE_TEAL))
+                                .child(Icon::new(IconName::Keyboard).xsmall()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(gpui::rgb(INK_PRIMARY))
-                                .child("键鼠控制（内置 P2P KVM）"),
+                                .child("键鼠控制"),
                         )
                         .child(
                             div()
                                 .px_1p5()
-                                .py_0p5()
-                                .rounded(px(5.0))
+                                .py(px(1.5))
+                                .rounded_full()
                                 .bg(status_bg)
                                 .text_size(px(10.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -2205,9 +2394,15 @@ fn render_inline_kvm_panel(
     if let Some(err) = &kvm_status.last_error {
         let mut warn_row = h_flex()
             .w_full()
+            .px_2p5()
+            .py_2()
             .gap_2()
             .items_center()
             .justify_between()
+            .rounded(px(8.0))
+            .bg(gpui::rgb(WARN_AMBER).opacity(0.08))
+            .border_1()
+            .border_color(gpui::Hsla::from(gpui::rgb(WARN_AMBER)).opacity(0.22))
             .child(
                 div()
                     .flex_1()
@@ -2226,7 +2421,7 @@ fn render_inline_kvm_panel(
                 },
             ));
         }
-        panel = panel.child(warn_row);
+        card = card.child(warn_row);
     }
 
     if let Some(peer) = remote_peer
@@ -2236,74 +2431,83 @@ fn render_inline_kvm_panel(
         let host =
             crate::sync_runtime::peer_lan_host(&peer.peer_id).or_else(|| peer.preferred_host());
         let subtitle = match host {
-            Some(ip) => format!("屏幕方位（{ip}）："),
-            None => "屏幕方位（等待局域网地址）：".to_string(),
+            Some(ip) => format!("屏幕方位（{ip}）"),
+            None => "屏幕方位（等待局域网地址）".to_string(),
         };
 
-        let mut edge_bar = h_flex().gap_1().flex_wrap();
+        let mut edge_track = h_flex()
+            .w_full()
+            .p(px(2.5))
+            .gap(px(2.0))
+            .rounded(px(8.5))
+            .bg(gpui::rgb(TRACK_BG));
         for edge in KvmEdge::ALL {
             let selected = edge == current_edge;
             let peer_id = peer.peer_id.clone();
-            edge_bar = edge_bar.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "kvm-edge-{}-{:?}",
-                        peer.peer_id, edge
-                    )))
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .bg(if selected {
-                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
-                    } else {
-                        gpui::white()
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
-                    } else {
-                        gpui::black().opacity(0.09)
-                    })
-                    .text_color(if selected {
-                        gpui::white()
-                    } else {
-                        gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
-                    })
-                    .child(edge.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_kvm_peer_edge(peer_id.clone(), edge, cx);
-                    })),
-            );
+            let mut seg = h_flex()
+                .id(SharedString::from(format!(
+                    "kvm-edge-{}-{:?}",
+                    peer.peer_id, edge
+                )))
+                .flex_1()
+                .py_1()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.5))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .font_weight(if selected {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .child(edge.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_kvm_peer_edge(peer_id.clone(), edge, cx);
+                }));
+            seg = if selected {
+                seg.bg(gpui::white())
+                    .text_color(gpui::rgb(ACCENT_BLUE))
+                    .shadow_xs()
+            } else {
+                seg.text_color(gpui::rgb(INK_MUTED)).hover(|s| {
+                    s.bg(gpui::white().opacity(0.55))
+                        .text_color(gpui::rgb(INK_PRIMARY))
+                })
+            };
+            edge_track = edge_track.child(seg);
         }
 
-        panel = panel.child(
-            h_flex()
+        card = card.child(
+            v_flex()
                 .w_full()
-                .gap_2()
-                .items_center()
-                .justify_between()
+                .gap_1p5()
                 .child(
                     div()
                         .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(gpui::rgb(INK_MUTED))
                         .child(SharedString::from(subtitle)),
                 )
-                .child(edge_bar),
+                .child(edge_track),
         );
     }
 
-    panel
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(gpui::rgb(INK_SUBTLE))
-                .child(
-                    "选择方位并启动后，鼠标滑过对应屏幕边缘即可跨屏控制 · Ctrl+Alt+Esc 随时释放",
-                ),
-        )
+    card = card.child(
+        div()
+            .text_size(px(10.5))
+            .text_color(gpui::rgb(INK_SUBTLE))
+            .child("鼠标滑过对应屏幕边缘即可跨屏控制 · Ctrl+Alt+Esc 随时释放"),
+    );
+
+    div()
+        .w_full()
+        .px_3()
+        .py_2p5()
+        .bg(gpui::rgb(CANVAS_BG))
+        .border_t_1()
+        .border_color(gpui::black().opacity(0.06))
+        .child(card)
         .into_any_element()
 }
 

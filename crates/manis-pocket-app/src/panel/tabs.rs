@@ -22,12 +22,15 @@ use crate::sync_runtime::{DiscoveredPeer, PendingPairing, SyncStatus};
 use crate::{h_flex, icons, open_settings_pane, settings_ui, v_flex};
 
 /// Surface & ink palette shared across the tabbed popup shell.
-pub(crate) const HEADER_STRIP_BG: u32 = 0xF6F6F8;
+pub(crate) const HEADER_STRIP_BG: u32 = 0xF7F7F9;
+pub(crate) const CANVAS_BG: u32 = 0xF5F6F8;
+pub(crate) const TRACK_BG: u32 = 0xEBECEF;
 pub(crate) const INK_PRIMARY: u32 = 0x1D1D1F;
 pub(crate) const INK_MUTED: u32 = 0x6E6E73;
 pub(crate) const INK_SUBTLE: u32 = 0x8E8E93;
 pub(crate) const ACCENT_BLUE: u32 = 0x0A84FF;
 pub(crate) const ONLINE_GREEN: u32 = 0x24A148;
+pub(crate) const UNREAD_RED: u32 = 0xFF3B30;
 
 /// Top-level tabs shown in the segmented pill bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -178,7 +181,7 @@ pub(crate) fn header_icon_button(
         .into_any_element()
 }
 
-/// Renders the 3-tab segmented pill bar (`剪贴板` / `对话` / `添加好友`).
+/// Renders the 3-tab macOS-style recessed segmented control (`剪贴板` / `对话` / `添加好友`).
 pub(crate) fn render_tab_bar(
     active_tab: PanelTab,
     clipboard_count: usize,
@@ -188,44 +191,71 @@ pub(crate) fn render_tab_bar(
     pending_count: usize,
     cx: &mut gpui::Context<HistoryPanel>,
 ) -> AnyElement {
-    let mut bar = h_flex().w_full().px_3().pb_2().gap_1();
+    let mut track = h_flex()
+        .w_full()
+        .p(px(3.0))
+        .gap(px(2.0))
+        .rounded(px(10.0))
+        .bg(gpui::rgb(TRACK_BG));
+
     for tab in PanelTab::ALL {
         let selected = tab == active_tab;
+        let show_unread_pill = tab == PanelTab::Chat && chat_unread > 0;
         let count_text: Option<String> = match tab {
             PanelTab::Clipboard if clipboard_count > 0 => Some(clipboard_count.to_string()),
-            PanelTab::Chat if chat_unread > 0 => Some(chat_unread.to_string()),
-            PanelTab::Chat if paired_count > 0 => Some(paired_count.to_string()),
+            PanelTab::Chat if !show_unread_pill && paired_count > 0 => {
+                Some(paired_count.to_string())
+            }
             PanelTab::Devices if devices_badge > 0 => Some(devices_badge.to_string()),
             _ => None,
         };
-        let has_alert = (tab == PanelTab::Devices && pending_count > 0)
-            || (tab == PanelTab::Chat && chat_unread > 0 && !selected);
+        let has_pending_dot = tab == PanelTab::Devices && pending_count > 0;
 
         let mut pill = h_flex()
             .id(tab.id())
             .flex_1()
-            .h(px(30.0))
+            .h(px(28.0))
             .items_center()
             .justify_center()
-            .gap_1()
-            .rounded(px(8.0))
+            .gap_1p5()
+            .rounded(px(7.5))
             .cursor_pointer()
             .text_size(px(12.5))
             .child(div().child(tab.label()));
 
-        if let Some(count) = count_text {
+        if show_unread_pill {
             pill = pill.child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(gpui::rgb(INK_SUBTLE))
+                    .px_1p5()
+                    .py(px(1.0))
+                    .rounded_full()
+                    .bg(gpui::rgb(UNREAD_RED))
+                    .text_size(px(10.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(gpui::white())
+                    .child(SharedString::from(if chat_unread > 99 {
+                        "99+".to_string()
+                    } else {
+                        chat_unread.to_string()
+                    })),
+            );
+        } else if let Some(count) = count_text {
+            pill = pill.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(if selected {
+                        gpui::rgb(INK_MUTED)
+                    } else {
+                        gpui::rgb(INK_SUBTLE)
+                    })
                     .child(SharedString::from(count)),
             );
         }
-        if has_alert {
+        if has_pending_dot {
             pill = pill.child(
                 div()
                     .size(px(6.0))
-                    .rounded(px(3.0))
+                    .rounded_full()
                     .bg(gpui::rgb(ACCENT_BLUE)),
             );
         }
@@ -235,23 +265,29 @@ pub(crate) fn render_tab_bar(
                 .text_color(gpui::rgb(INK_PRIMARY))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .border_1()
-                .border_color(gpui::black().opacity(0.06))
+                .border_color(gpui::black().opacity(0.05))
                 .shadow_xs()
         } else {
             pill.text_color(gpui::rgb(INK_MUTED))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .hover(|style| {
                     style
-                        .bg(gpui::black().opacity(0.04))
+                        .bg(gpui::white().opacity(0.55))
                         .text_color(gpui::rgb(INK_PRIMARY))
                 })
         };
 
-        bar = bar.child(pill.on_click(cx.listener(move |this, _, window, cx| {
+        track = track.child(pill.on_click(cx.listener(move |this, _, window, cx| {
             this.set_active_tab(tab, window, cx);
         })));
     }
-    bar.into_any_element()
+
+    div()
+        .w_full()
+        .px_3()
+        .pb_2p5()
+        .child(track)
+        .into_any_element()
 }
 
 /// View model passed into [`render_devices_tab`] from `HistoryPanel`.
@@ -263,9 +299,9 @@ pub(crate) struct DevicesViewProps<'a> {
     pub(crate) scroll_handle: &'a ScrollHandle,
 }
 
-/// Renders the `设备` tab with Bluetooth-style connection lifecycle controls
-/// (manual connect/disconnect, auto-connect toggle, multi-NIC route book,
-/// add-by-IP for LAN/ZeroTier, trust-tier isolation, and delete/unpair).
+/// Renders the `添加好友` tab in a clean macOS inset-grouped card layout:
+/// local device card, direct IP add-friend card, pending pairing approvals,
+/// nearby LAN discovery, and already-added friend device management.
 pub(crate) fn render_devices_tab(
     props: DevicesViewProps<'_>,
     cx: &mut gpui::Context<HistoryPanel>,
@@ -280,6 +316,10 @@ pub(crate) fn render_devices_tab(
     let mut content = v_flex()
         .id("devices-tab-scroll")
         .size_full()
+        .bg(gpui::rgb(CANVAS_BG))
+        .px_3()
+        .py_3()
+        .gap_2p5()
         .overflow_y_scroll()
         .track_scroll(scroll_handle);
 
@@ -289,19 +329,19 @@ pub(crate) fn render_devices_tab(
         content = content.child(
             div()
                 .w_full()
-                .px_3p5()
-                .py_1p5()
-                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.06))
-                .border_b_1()
-                .border_color(gpui::black().opacity(0.06))
+                .px_3()
+                .py_2()
+                .rounded(px(10.0))
+                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.08))
+                .border_1()
+                .border_color(gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.18))
                 .text_size(px(11.5))
                 .text_color(gpui::rgb(INK_PRIMARY))
                 .child(SharedString::from(hint.to_string())),
         );
     }
 
-    // 1. Pending pairing requests: distinguish outgoing ("waiting for peer")
-    // from incoming ("peer asked to pair with us").
+    // 1. Pending pairing requests (highlighted card at the very top).
     for request in &snapshot.pending {
         let accept_id = request.peer_id.clone();
         let accept_pin = request.pin.clone();
@@ -318,8 +358,8 @@ pub(crate) fn render_devices_tab(
             )
         } else {
             (
-                format!("配对请求 · {title}"),
-                format!("验证码：{}", request.pin),
+                format!("好友请求 · {title}"),
+                format!("核对验证码：{}", request.pin),
             )
         };
         let mut action_row = h_flex().gap_1p5();
@@ -330,10 +370,11 @@ pub(crate) fn render_devices_tab(
                         "pair-accept-{}",
                         request.peer_id
                     )))
-                    .px_2p5()
+                    .px_3()
                     .py_1()
-                    .rounded(px(6.0))
+                    .rounded(px(7.0))
                     .bg(gpui::rgb(ACCENT_BLUE))
+                    .hover(|s| s.opacity(0.90))
                     .text_size(px(11.5))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(gpui::white())
@@ -350,10 +391,11 @@ pub(crate) fn render_devices_tab(
                     "pair-reject-{}",
                     request.peer_id
                 )))
-                .px_2()
+                .px_2p5()
                 .py_1()
-                .rounded(px(6.0))
+                .rounded(px(7.0))
                 .bg(gpui::black().opacity(0.06))
+                .hover(|s| s.bg(gpui::black().opacity(0.10)))
                 .text_size(px(11.5))
                 .text_color(gpui::rgb(INK_PRIMARY))
                 .cursor_pointer()
@@ -366,17 +408,20 @@ pub(crate) fn render_devices_tab(
             h_flex()
                 .w_full()
                 .px_3p5()
-                .py_2p5()
-                .gap_2()
+                .py_3()
+                .gap_2p5()
                 .items_center()
                 .justify_between()
-                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.06))
-                .border_b_1()
-                .border_color(gpui::black().opacity(0.06))
+                .rounded(px(12.0))
+                .bg(gpui::white())
+                .border_1()
+                .border_color(gpui::Hsla::from(gpui::rgb(ACCENT_BLUE)).opacity(0.32))
+                .shadow_xs()
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w(px(0.0))
+                        .gap_0p5()
                         .child(
                             div()
                                 .text_size(px(13.0))
@@ -387,7 +432,8 @@ pub(crate) fn render_devices_tab(
                         .child(
                             div()
                                 .text_size(px(11.5))
-                                .text_color(gpui::rgb(INK_MUTED))
+                                .text_color(gpui::rgb(ACCENT_BLUE))
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .child(SharedString::from(subtitle)),
                         ),
                 )
@@ -395,7 +441,7 @@ pub(crate) fn render_devices_tab(
         );
     }
 
-    // 2. Local device identity & sync engine status row.
+    // 2. Local device identity card (click to rename in Sync settings).
     let has_active_peer = snapshot.online_count() > 0
         || snapshot
             .discovered_unpaired
@@ -409,7 +455,7 @@ pub(crate) fn render_devices_tab(
         format!("异常 · {err}")
     } else if snapshot.status.listening.is_some() {
         format!(
-            "本机在线 · 已发现 {} 台",
+            "本机在线 · 附近发现 {} 台",
             snapshot.discovered_unpaired.len()
         )
     } else {
@@ -420,56 +466,204 @@ pub(crate) fn render_devices_tab(
     } else {
         0
     };
-    content = content.child(inset_row(
-        "device-local-self",
-        IconName::Laptop,
-        &settings.sync_device_name,
-        &local_status,
-        Some(local_bars),
-        true,
-        move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
-    ));
-
-    // 2.5. Inline add-device / add-friend bar (works across LAN & ZeroTier NICs).
     content = content.child(
-        h_flex()
+        div()
             .w_full()
-            .px_3p5()
-            .py_2()
-            .gap_2()
-            .items_center()
-            .border_b_1()
+            .rounded(px(12.0))
+            .bg(gpui::white())
+            .border_1()
             .border_color(gpui::black().opacity(0.06))
+            .shadow_xs()
+            .overflow_hidden()
+            .child(inset_row(
+                "device-local-self",
+                IconName::Laptop,
+                &settings.sync_device_name,
+                &local_status,
+                Some(local_bars),
+                true,
+                move |_, _, cx| open_settings_pane(cx, Some(settings_ui::Pane::Sync)),
+            )),
+    );
+
+    // 3. Direct IP / address add-friend card.
+    content = content.child(
+        v_flex()
+            .w_full()
+            .p_3()
+            .gap_2()
+            .rounded(px(12.0))
+            .bg(gpui::white())
+            .border_1()
+            .border_color(gpui::black().opacity(0.06))
+            .shadow_xs()
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(Input::new(add_peer_input).xsmall().cleanable(true)),
-            )
-            .child(
-                div()
-                    .id("devices-add-peer-submit")
-                    .px_2p5()
-                    .py_1()
-                    .rounded(px(6.0))
-                    .bg(gpui::rgb(ACCENT_BLUE))
-                    .hover(|s| s.opacity(0.9))
-                    .cursor_pointer()
                     .text_size(px(11.5))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(gpui::white())
-                    .child("添加直连")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.submit_add_peer_address(window, cx);
-                    })),
+                    .text_color(gpui::rgb(INK_MUTED))
+                    .child("通过 IP 或地址添加好友（支持局域网 / 虚拟局域网）"),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(Input::new(add_peer_input).xsmall().cleanable(true)),
+                    )
+                    .child(
+                        h_flex()
+                            .id("devices-add-peer-submit")
+                            .px_3()
+                            .py_1p5()
+                            .gap_1()
+                            .items_center()
+                            .rounded(px(8.0))
+                            .bg(gpui::rgb(ACCENT_BLUE))
+                            .hover(|s| s.opacity(0.90))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(gpui::white())
+                            .child(Icon::new(IconName::UserPlus).xsmall())
+                            .child("添加")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_add_peer_address(window, cx);
+                            })),
+                    ),
             ),
     );
 
-    // 3. Paired devices & friends (keep focus on adding/managing friends;
-    //    screen sharing, file sharing, and KVM live inside each friend's chat).
+    // 4. Nearby discovered unpaired devices (front & center right under IP add!).
+    if !snapshot.discovered_unpaired.is_empty() {
+        let mut card = v_flex()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(gpui::white())
+            .border_1()
+            .border_color(gpui::black().opacity(0.06))
+            .shadow_xs()
+            .overflow_hidden();
+
+        for (idx, peer) in snapshot.discovered_unpaired.iter().enumerate() {
+            let peer_id = peer.peer_id.clone();
+            let pending_for_peer = snapshot
+                .pending
+                .iter()
+                .find(|req| req.peer_id == peer.peer_id);
+            let title = if peer.display_name.trim().is_empty() {
+                crate::peers::short_peer_id(&peer.peer_id)
+            } else {
+                peer.display_name.clone()
+            };
+            let action_el = if let Some(req) = pending_for_peer {
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(7.0))
+                    .bg(gpui::black().opacity(0.05))
+                    .text_size(px(11.5))
+                    .text_color(gpui::rgb(INK_MUTED))
+                    .child(if req.outgoing {
+                        "等待确认…"
+                    } else {
+                        "待处理"
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .id(SharedString::from(format!(
+                        "discover-pair-{}",
+                        peer.peer_id
+                    )))
+                    .px_3()
+                    .py_1()
+                    .rounded(px(7.0))
+                    .bg(gpui::rgb(ACCENT_BLUE))
+                    .hover(|s| s.opacity(0.90))
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(gpui::white())
+                    .cursor_pointer()
+                    .child("加为好友")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_pairing(peer_id.clone(), cx);
+                    }))
+                    .into_any_element()
+            };
+            if idx > 0 {
+                card = card.child(
+                    div()
+                        .ml(px(52.0))
+                        .h(px(1.0))
+                        .bg(gpui::black().opacity(0.05)),
+                );
+            }
+            card = card.child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .gap_2p5()
+                    .items_center()
+                    .hover(|style| style.bg(gpui::black().opacity(0.025)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(32.0))
+                            .rounded(px(9.0))
+                            .bg(gpui::rgb(ACCENT_BLUE).opacity(0.10))
+                            .text_color(gpui::rgb(ACCENT_BLUE))
+                            .child(Icon::new(IconName::Wifi).small()),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(gpui::rgb(INK_PRIMARY))
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(gpui::rgb(INK_SUBTLE))
+                                    .child(SharedString::from(crate::peers::short_peer_id(
+                                        &peer.peer_id,
+                                    ))),
+                            ),
+                    )
+                    .child(action_el),
+            );
+        }
+
+        content = content
+            .child(section_label("附近发现 · 点击配对加为好友"))
+            .child(card);
+    }
+
+    // 5. Already-added friend devices (clean inset grouped card).
     if !snapshot.paired.is_empty() {
-        content = content.child(section_label("已添加的设备好友"));
-        for peer in &snapshot.paired {
+        let mut card = v_flex()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(gpui::white())
+            .border_1()
+            .border_color(gpui::black().opacity(0.06))
+            .shadow_xs()
+            .overflow_hidden();
+
+        for (idx, peer) in snapshot.paired.iter().enumerate() {
             let label = peer.label();
             let detail = peer.detail();
             let all_hosts = peer.known_hosts();
@@ -493,79 +687,95 @@ pub(crate) fn render_devices_tab(
             let dm_peer_name = label.clone();
             let unpair_peer_id = peer.peer_id.clone();
 
-            let mut top_actions = h_flex().gap_1p5().items_center().child(
-                div()
-                    .id(SharedString::from(format!("peer-conn-{}", peer.peer_id)))
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .bg(if is_online {
-                        gpui::black().opacity(0.06)
-                    } else {
-                        gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
-                    })
-                    .text_color(if is_online {
-                        gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
-                    } else {
-                        gpui::white()
-                    })
-                    .child(if is_online { "断开" } else { "连接" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if is_online {
-                            this.disconnect_peer(conn_peer_id.clone(), cx);
+            let top_actions = h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("peer-conn-{}", peer.peer_id)))
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .bg(if is_online {
+                            gpui::black().opacity(0.055)
                         } else {
-                            this.connect_peer(conn_peer_id.clone(), cx);
-                        }
-                    })),
-            );
+                            gpui::Hsla::from(gpui::rgb(ACCENT_BLUE))
+                        })
+                        .text_color(if is_online {
+                            gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
+                        } else {
+                            gpui::white()
+                        })
+                        .hover(|s| {
+                            if is_online {
+                                s.bg(gpui::black().opacity(0.10))
+                            } else {
+                                s.opacity(0.90)
+                            }
+                        })
+                        .child(if is_online { "断开" } else { "连接" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_online {
+                                this.disconnect_peer(conn_peer_id.clone(), cx);
+                            } else {
+                                this.connect_peer(conn_peer_id.clone(), cx);
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("peer-chat-{}", peer.peer_id)))
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .bg(gpui::rgb(ACCENT_BLUE).opacity(0.10))
+                        .text_color(gpui::rgb(ACCENT_BLUE))
+                        .hover(|s| s.bg(gpui::rgb(ACCENT_BLUE).opacity(0.18)))
+                        .child("发消息")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_dm_with_peer(
+                                dm_peer_id.clone(),
+                                dm_peer_name.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                );
 
-            top_actions = top_actions.child(
-                div()
-                    .id(SharedString::from(format!("peer-chat-{}", peer.peer_id)))
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .bg(gpui::rgb(ACCENT_BLUE).opacity(0.10))
-                    .text_color(gpui::rgb(ACCENT_BLUE))
-                    .hover(|s| s.bg(gpui::rgb(ACCENT_BLUE).opacity(0.18)))
-                    .child("发消息")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_dm_with_peer(
-                            dm_peer_id.clone(),
-                            dm_peer_name.clone(),
-                            window,
-                            cx,
-                        );
-                    })),
-            );
+            if idx > 0 {
+                card = card.child(
+                    div()
+                        .ml(px(52.0))
+                        .h(px(1.0))
+                        .bg(gpui::black().opacity(0.05)),
+                );
+            }
 
-            content = content.child(
+            card = card.child(
                 v_flex()
                     .w_full()
-                    .px_3p5()
-                    .py_2()
-                    .gap_1p5()
-                    .border_b_1()
-                    .border_color(gpui::black().opacity(0.06))
-                    .hover(|style| style.bg(gpui::black().opacity(0.02)))
+                    .px_3()
+                    .py_2p5()
+                    .gap_2()
+                    .hover(|style| style.bg(gpui::black().opacity(0.018)))
                     .child(
                         h_flex()
                             .w_full()
-                            .gap_2()
+                            .gap_2p5()
                             .items_center()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(24.0))
-                                    .rounded(px(6.0))
+                                    .size(px(32.0))
+                                    .rounded(px(9.0))
                                     .bg(if is_online {
                                         gpui::Hsla::from(gpui::rgb(ONLINE_GREEN)).opacity(0.12)
                                     } else {
@@ -574,9 +784,9 @@ pub(crate) fn render_devices_tab(
                                     .text_color(if is_online {
                                         gpui::Hsla::from(gpui::rgb(0x1B7F37))
                                     } else {
-                                        gpui::Hsla::from(gpui::rgb(INK_PRIMARY))
+                                        gpui::Hsla::from(gpui::rgb(INK_MUTED))
                                     })
-                                    .child(Icon::new(IconName::Monitor).xsmall()),
+                                    .child(Icon::new(IconName::Monitor).small()),
                             )
                             .child(
                                 div()
@@ -584,7 +794,7 @@ pub(crate) fn render_devices_tab(
                                     .min_w(px(0.0))
                                     .truncate()
                                     .text_size(px(13.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(gpui::rgb(INK_PRIMARY))
                                     .child(SharedString::from(label)),
                             )
@@ -594,7 +804,7 @@ pub(crate) fn render_devices_tab(
                     .child(
                         h_flex()
                             .w_full()
-                            .pl(px(32.0))
+                            .pl(px(42.0))
                             .gap_1p5()
                             .items_center()
                             .justify_between()
@@ -680,9 +890,9 @@ pub(crate) fn render_devices_tab(
                                                 gpui::rgb(INK_SUBTLE)
                                             })
                                             .child(if auto_connect {
-                                                "自动连:开"
+                                                "自动连"
                                             } else {
-                                                "自动连:关"
+                                                "手动连"
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.toggle_peer_auto_connect(
@@ -714,105 +924,16 @@ pub(crate) fn render_devices_tab(
                     ),
             );
         }
+
+        content = content.child(section_label("已添加的设备好友")).child(card);
     }
 
-    // 4. Discovered unpaired devices on LAN.
-    if !snapshot.discovered_unpaired.is_empty() {
-        content = content.child(section_label("附近发现"));
-        for peer in &snapshot.discovered_unpaired {
-            let peer_id = peer.peer_id.clone();
-            let pending_for_peer = snapshot
-                .pending
-                .iter()
-                .find(|req| req.peer_id == peer.peer_id);
-            let title = if peer.display_name.trim().is_empty() {
-                crate::peers::short_peer_id(&peer.peer_id)
-            } else {
-                peer.display_name.clone()
-            };
-            let action_el = if let Some(req) = pending_for_peer {
-                div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(6.0))
-                    .bg(gpui::black().opacity(0.05))
-                    .text_size(px(11.5))
-                    .text_color(gpui::rgb(INK_MUTED))
-                    .child(if req.outgoing {
-                        "等待确认…"
-                    } else {
-                        "待处理"
-                    })
-                    .into_any_element()
-            } else {
-                div()
-                    .id(SharedString::from(format!(
-                        "discover-pair-{}",
-                        peer.peer_id
-                    )))
-                    .px_2p5()
-                    .py_0p5()
-                    .rounded(px(6.0))
-                    .bg(gpui::rgb(ACCENT_BLUE))
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(gpui::white())
-                    .cursor_pointer()
-                    .child("配对")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.request_pairing(peer_id.clone(), cx);
-                    }))
-                    .into_any_element()
-            };
-            content = content.child(
-                h_flex()
-                    .w_full()
-                    .px_3p5()
-                    .py_2p5()
-                    .gap_2p5()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(gpui::black().opacity(0.06))
-                    .hover(|style| style.bg(gpui::black().opacity(0.025)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(24.0))
-                            .rounded(px(6.0))
-                            .bg(gpui::rgb(ACCENT_BLUE).opacity(0.10))
-                            .text_color(gpui::rgb(ACCENT_BLUE))
-                            .child(Icon::new(IconName::Wifi).xsmall()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(13.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(gpui::rgb(INK_PRIMARY))
-                            .child(SharedString::from(title)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(gpui::rgb(INK_SUBTLE))
-                            .child(SharedString::from(crate::peers::short_peer_id(
-                                &peer.peer_id,
-                            ))),
-                    )
-                    .child(action_el),
-            );
-        }
-    }
-
-    // 5. Helpful action row when no remote devices are paired yet.
+    // 6. Helpful action card when no remote devices are paired or discovered yet.
     if snapshot.paired.is_empty() && snapshot.discovered_unpaired.is_empty() {
         let hint = if settings.sync_enabled {
-            "同一局域网下开启同步的设备会自动出现在这里，也可在设置里手动输入地址直连。"
+            "同一局域网下开启同步的设备会自动出现在这里，也可在上方直接输入 IP 添加。"
         } else {
-            "开启多设备同步后，即可自动发现局域网终端并配对，后续用于群聊、文件共享与键鼠协同。"
+            "开启多设备同步后，即可自动发现局域网终端并加为好友，用于对话、文件共享、控屏与键鼠协同。"
         };
         let cta = if settings.sync_enabled {
             "打开同步设置"
@@ -911,9 +1032,8 @@ pub(crate) fn render_minimal_footer(
 fn section_label(title: &'static str) -> AnyElement {
     div()
         .w_full()
-        .px_3p5()
-        .pt_2p5()
-        .pb_1()
+        .px_1p5()
+        .pt_1()
         .text_size(px(11.0))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(gpui::rgb(INK_SUBTLE))
@@ -933,25 +1053,23 @@ fn inset_row(
     let mut row = h_flex()
         .id(id)
         .w_full()
-        .px_3p5()
+        .px_3()
         .py_2p5()
         .gap_2p5()
         .items_center()
-        .border_b_1()
-        .border_color(gpui::black().opacity(0.06))
         .cursor_pointer()
-        .hover(|style| style.bg(gpui::black().opacity(0.03)))
+        .hover(|style| style.bg(gpui::black().opacity(0.025)))
         .child(
             div()
                 .flex()
                 .flex_shrink_0()
                 .items_center()
                 .justify_center()
-                .size(px(24.0))
-                .rounded(px(6.0))
-                .bg(gpui::black().opacity(0.04))
-                .text_color(gpui::rgb(INK_PRIMARY))
-                .child(Icon::new(icon).xsmall()),
+                .size(px(32.0))
+                .rounded(px(9.0))
+                .bg(gpui::rgb(ACCENT_BLUE).opacity(0.10))
+                .text_color(gpui::rgb(ACCENT_BLUE))
+                .child(Icon::new(icon).small()),
         )
         .child(
             div()
@@ -961,17 +1079,17 @@ fn inset_row(
                 .whitespace_nowrap()
                 .truncate()
                 .text_size(px(13.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(gpui::rgb(INK_PRIMARY))
                 .child(SharedString::from(title.to_string())),
         )
         .child(
             div()
-                .max_w(px(230.0))
+                .max_w(px(210.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .truncate()
-                .text_size(px(12.0))
+                .text_size(px(11.5))
                 .text_color(gpui::rgb(INK_SUBTLE))
                 .child(SharedString::from(right_detail.to_string())),
         );

@@ -341,14 +341,26 @@ async fn handle_screen_request(
     let bytes = if let Some(hit) = cached {
         hit
     } else {
-        let Ok(Ok(fresh)) = tokio::task::spawn_blocking(capture_screen_jpeg).await else {
-            return write_simple_response(
-                stream,
-                503,
-                "Service Unavailable",
-                "Screen capture unavailable on host",
-            )
-            .await;
+        let fresh = match tokio::task::spawn_blocking(capture_screen_jpeg).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return write_simple_response(
+                    stream,
+                    403,
+                    "Forbidden",
+                    "Host Screen Recording permission required",
+                )
+                .await;
+            }
+            _ => {
+                return write_simple_response(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    "Screen capture unavailable on host",
+                )
+                .await;
+            }
         };
         {
             let mut guard = registry.screen_cache.write();
@@ -374,9 +386,39 @@ async fn handle_screen_request(
     stream.flush().await
 }
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn ensure_macos_screen_capture_permission() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    static PROMPTED_ONCE: AtomicBool = AtomicBool::new(false);
+
+    if unsafe { CGPreflightScreenCaptureAccess() } {
+        return true;
+    }
+    // Prompt at most once per process lifetime so remote frame polling never
+    // spawns `/usr/sbin/screencapture` in a loop and floods macOS dialogs.
+    if !PROMPTED_ONCE.swap(true, Ordering::SeqCst) {
+        let _ = unsafe { CGRequestScreenCaptureAccess() };
+    }
+    false
+}
+
 fn capture_screen_jpeg() -> std::io::Result<Vec<u8>> {
     #[cfg(target_os = "macos")]
     {
+        if !ensure_macos_screen_capture_permission() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "macOS Screen Recording permission not granted",
+            ));
+        }
         let tmp = std::env::temp_dir().join(format!("manis-screen-{}.jpg", uuid::Uuid::new_v4()));
         let status = std::process::Command::new("/usr/sbin/screencapture")
             .args(["-x", "-t", "jpg", "-C"])

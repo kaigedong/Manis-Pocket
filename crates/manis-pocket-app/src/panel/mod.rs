@@ -237,23 +237,23 @@ impl HistoryPanel {
             window.focus(&focus_handle, cx);
         }
 
-        // Sync runs only when the user enabled it; the observer lives in the
-        // core's threads and talks to us through a channel.
+        // Subscribe to the process-wide sync engine (started once at app launch)
+        // so opening and closing popups never spawns duplicate libp2p swarms.
         if settings.sync_enabled {
-            let (sync_tx, mut sync_rx) = futures::channel::mpsc::unbounded();
-            sync_runtime::start(history.clone(), &settings, sync_tx);
-            cx.spawn(async move |this, cx| {
-                while let Some(notice) = sync_rx.next().await {
-                    if this
-                        .update(cx, |this, cx| this.on_sync_notice(notice, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .detach();
+            sync_runtime::ensure_started(history.clone(), &settings);
         }
+        let mut sync_rx = sync_runtime::subscribe();
+        cx.spawn(async move |this, cx| {
+            while let Some(notice) = sync_rx.next().await {
+                if this
+                    .update(cx, |this, cx| this.on_sync_notice(notice, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.subscribe(&input, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {

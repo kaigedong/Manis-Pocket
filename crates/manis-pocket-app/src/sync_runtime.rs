@@ -7,14 +7,14 @@
 //! The observer runs on libp2p's threads, so it never touches GPUI state — it
 //! pushes into a channel that the UI polls on its own tick.
 
-use futures::channel::mpsc::UnboundedSender;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use manis_pocket_core::chat::ChatSyncEvent;
 use manis_pocket_core::history::HistoryManager;
 use manis_pocket_core::model::ClipboardItem;
 use manis_pocket_core::platform::ClipboardObserver;
 use std::collections::HashSet;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::settings::Settings;
 
@@ -81,6 +81,59 @@ static STATUS: Mutex<SyncStatus> = Mutex::new(SyncStatus {
     last_error: None,
 });
 
+/// Process-wide guard ensuring the sync engine is started once instead of once
+/// per popup window open.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Active UI window subscribers receiving [`SyncNotice`] events from the single
+/// process-wide sync engine.
+static SUBSCRIBERS: Mutex<Vec<UnboundedSender<SyncNotice>>> = Mutex::new(Vec::new());
+
+/// Subscribes a UI view to notices from the process-wide sync engine.
+pub fn subscribe() -> UnboundedReceiver<SyncNotice> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    if let Ok(mut subs) = SUBSCRIBERS.lock() {
+        subs.push(tx);
+    }
+    rx
+}
+
+fn broadcast(notice: SyncNotice) {
+    if let Ok(mut subs) = SUBSCRIBERS.lock() {
+        subs.retain(|tx| tx.unbounded_send(notice.clone()).is_ok());
+    }
+}
+
+fn is_fake_ip_tun_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    matches!(ip.octets(), [198, 18 | 19, ..])
+}
+
+fn listening_addr_rank(address: &str) -> u8 {
+    let mut parts = address.split('/');
+    while let Some(seg) = parts.next() {
+        if seg == "ip4" {
+            if let Some(raw_ip) = parts.next()
+                && let Ok(ip) = raw_ip.parse::<std::net::Ipv4Addr>()
+            {
+                if ip.is_unspecified() || ip.is_link_local() || ip.is_loopback() {
+                    return 9;
+                }
+                if is_fake_ip_tun_ipv4(ip) {
+                    return 8;
+                }
+                return match ip.octets() {
+                    [192, 168, ..] => 0,
+                    [172, b, ..] if (16..=31).contains(&b) => 1,
+                    [10, ..] => 2,
+                    _ => 3,
+                };
+            }
+            break;
+        }
+    }
+    7
+}
+
 /// The engine's current state, as the settings window shows it.
 pub(crate) fn status() -> SyncStatus {
     STATUS
@@ -91,7 +144,14 @@ pub(crate) fn status() -> SyncStatus {
 
 fn remember_listening(address: &str) {
     if let Ok(mut status) = STATUS.lock() {
-        status.listening = Some(address.to_string());
+        let new_rank = listening_addr_rank(address);
+        let should_replace = match status.listening.as_deref() {
+            None => true,
+            Some(current) => new_rank <= listening_addr_rank(current),
+        };
+        if should_replace {
+            status.listening = Some(address.to_string());
+        }
         status.last_error = None;
     }
 }
@@ -150,6 +210,7 @@ pub(crate) fn extract_preferred_lan_ipv4(addresses: &[String]) -> Option<String>
                     && !ip.is_loopback()
                     && !ip.is_unspecified()
                     && !ip.is_link_local()
+                    && !is_fake_ip_tun_ipv4(ip)
                 {
                     let octets = ip.octets();
                     let rank = match octets {
@@ -227,7 +288,7 @@ pub struct AppObserver {
     history: Arc<HistoryManager>,
     max_size: i32,
     unlimited: bool,
-    tx: UnboundedSender<SyncNotice>,
+    tx: Option<UnboundedSender<SyncNotice>>,
 }
 
 impl std::fmt::Debug for AppObserver {
@@ -245,7 +306,11 @@ impl AppObserver {
             SyncNotice::Error(message) => remember_error(message),
             _ => {}
         }
-        let _ = self.tx.unbounded_send(notice);
+        if let Some(tx) = &self.tx {
+            let _ = tx.unbounded_send(notice);
+        } else {
+            broadcast(notice);
+        }
     }
 }
 
@@ -390,26 +455,30 @@ impl ClipboardObserver for AppObserver {
     }
 }
 
-/// Starts sync when the user has it enabled. Returns whether it is running.
-pub fn start(
-    history: Arc<HistoryManager>,
-    settings: &Settings,
-    tx: UnboundedSender<SyncNotice>,
-) -> bool {
-    let chat_tx = tx.clone();
+/// Starts the process-wide sync engine once when `settings.sync_enabled` is true.
+/// Calling it again while already running is a no-op so opening/closing popup
+/// windows never spawns duplicate swarms or leaks sockets.
+pub fn ensure_started(history: Arc<HistoryManager>, settings: &Settings) -> bool {
+    if !settings.sync_enabled {
+        return false;
+    }
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+
     history.set_chat_listener(Arc::new(move |event| match event {
         ChatSyncEvent::MessageReceived {
             conversation_id, ..
         }
         | ChatSyncEvent::GroupSynced { conversation_id } => {
-            let _ = chat_tx.unbounded_send(SyncNotice::ChatUpdated {
+            broadcast(SyncNotice::ChatUpdated {
                 conversation_id: Some(conversation_id),
             });
         }
         ChatSyncEvent::DeliveryUpdated { .. }
         | ChatSyncEvent::TransferUpdated { .. }
         | ChatSyncEvent::ShareUpdated { .. } => {
-            let _ = chat_tx.unbounded_send(SyncNotice::ChatUpdated {
+            broadcast(SyncNotice::ChatUpdated {
                 conversation_id: None,
             });
         }
@@ -421,7 +490,7 @@ pub fn start(
             fps,
             ..
         } => {
-            let _ = chat_tx.unbounded_send(SyncNotice::ScreenShareOffered {
+            broadcast(SyncNotice::ScreenShareOffered {
                 peer_id,
                 session_id,
                 host_name,
@@ -430,7 +499,7 @@ pub fn start(
             });
         }
         ChatSyncEvent::ScreenShareStopped { session_id } => {
-            let _ = chat_tx.unbounded_send(SyncNotice::ScreenShareStopped { session_id });
+            broadcast(SyncNotice::ScreenShareStopped { session_id });
         }
     }));
 
@@ -438,7 +507,7 @@ pub fn start(
         history: history.clone(),
         max_size: settings.history_size as i32,
         unlimited: settings.unlimited_history,
-        tx,
+        tx: None,
     });
 
     match history.start_sync(
@@ -448,10 +517,38 @@ pub fn start(
     ) {
         Ok(()) => true,
         Err(error) => {
+            RUNNING.store(false, Ordering::Release);
             // Sync is optional; the clipboard manager works without it.
             eprintln!("sync disabled: could not start engine: {error:?}");
             false
         }
+    }
+}
+
+/// Stops the process-wide sync engine and clears live peer/listening state.
+pub fn stop(history: &HistoryManager) {
+    if !RUNNING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let _ = history.stop_sync();
+    if let Ok(mut status) = STATUS.lock() {
+        status.listening = None;
+    }
+    if let Ok(mut peers) = DISCOVERED.lock() {
+        peers.clear();
+    }
+    if let Ok(mut pending) = PENDING.lock() {
+        pending.clear();
+    }
+    broadcast(SyncNotice::PeersChanged);
+}
+
+/// Applies `settings.sync_enabled` immediately to the running sync engine.
+pub fn sync_with_settings(history: Arc<HistoryManager>, settings: &Settings) {
+    if settings.sync_enabled {
+        ensure_started(history, settings);
+    } else {
+        stop(&history);
     }
 }
 
@@ -471,7 +568,7 @@ mod tests {
             history: history.clone(),
             max_size: 1000,
             unlimited: false,
-            tx,
+            tx: Some(tx),
         };
         (history, observer, rx)
     }
@@ -578,6 +675,10 @@ mod tests {
 
     #[test]
     fn the_status_reports_the_last_error_until_the_engine_listens_again() {
+        if let Ok(mut guard) = STATUS.lock() {
+            guard.listening = None;
+            guard.last_error = None;
+        }
         remember_error("connection refused");
         assert_eq!(
             status().last_error.as_deref(),
@@ -586,11 +687,30 @@ mod tests {
         );
 
         remember_listening("/ip4/0.0.0.0/tcp/31774");
-        let status = status();
-        assert_eq!(status.listening.as_deref(), Some("/ip4/0.0.0.0/tcp/31774"));
+        let status_after = status();
+        assert_eq!(
+            status_after.listening.as_deref(),
+            Some("/ip4/0.0.0.0/tcp/31774")
+        );
         assert!(
-            status.last_error.is_none(),
+            status_after.last_error.is_none(),
             "a working listen address means the old error is stale"
+        );
+
+        // LAN IPv4 beats 0.0.0.0 / 127.0.0.1 and is never overwritten by proxy Fake-IP TUN (198.18.0.1).
+        remember_listening("/ip4/192.168.3.101/tcp/31774");
+        remember_listening("/ip4/198.18.0.1/tcp/31774");
+        remember_listening("/ip4/127.0.0.1/tcp/31774");
+        assert_eq!(
+            status().listening.as_deref(),
+            Some("/ip4/192.168.3.101/tcp/31774")
+        );
+        assert_eq!(
+            extract_preferred_lan_ipv4(&[
+                "/ip4/198.18.0.1/tcp/31774".into(),
+                "/ip4/10.147.20.140/tcp/31774".into(),
+            ]),
+            Some("10.147.20.140".into())
         );
     }
 

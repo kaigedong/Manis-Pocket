@@ -479,6 +479,12 @@ impl NetworkManager {
                     if peer_id == self.local_peer_id {
                         continue;
                     }
+                    if is_fake_ip_tun_multiaddr(&addr) {
+                        log::debug!(
+                            "Skipping unroutable Fake-IP TUN mDNS addr for {peer_id}: {addr}"
+                        );
+                        continue;
+                    }
                     // Skip self-dial only for NEW peers — known peers may have
                     // correct addresses from Identify that differ from the mDNS addr.
                     let is_known = self.discovered_peers.contains_key(&peer_id);
@@ -2313,12 +2319,24 @@ fn parse_transport_addr(raw: &str) -> Option<Multiaddr> {
     }
 }
 
+/// Returns true for RFC 2544 benchmarking addresses (`198.18.0.0/15`), which
+/// proxy TUN stacks (mihomo/Clash/Surge/Manis) assign as host-local fake-IP
+/// interfaces (`198.18.0.1`) that are identical across machines and unroutable.
+fn is_fake_ip_tun_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    matches!(ip.octets(), [198, 18 | 19, ..])
+}
+
+fn is_fake_ip_tun_multiaddr(addr: &Multiaddr) -> bool {
+    addr.iter()
+        .any(|proto| matches!(proto, Protocol::Ip4(ip) if is_fake_ip_tun_ipv4(ip)))
+}
+
 fn multiaddr_route_rank(addr: &Multiaddr) -> (u8, String) {
     let mut rank = 5u8;
     for proto in addr {
         match proto {
             Protocol::Ip4(ip) => {
-                if ip.is_unspecified() || ip.is_link_local() {
+                if ip.is_unspecified() || ip.is_link_local() || is_fake_ip_tun_ipv4(ip) {
                     rank = 9;
                 } else if ip.is_loopback() {
                     rank = 8;
@@ -2362,10 +2380,10 @@ fn merge_peer_multiaddrs(
         if clean.is_empty() {
             return;
         }
-        // Drop unspecified (0.0.0.0) and link-local (169.254.x.x).
+        // Drop unspecified (0.0.0.0), link-local (169.254.x.x), and proxy Fake-IP TUN (198.18.0.0/15).
         for proto in &clean {
             if let Protocol::Ip4(ip) = proto
-                && (ip.is_unspecified() || ip.is_link_local())
+                && (ip.is_unspecified() || ip.is_link_local() || is_fake_ip_tun_ipv4(ip))
             {
                 return;
             }
@@ -2934,5 +2952,28 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_secs(2), task_a).await;
             let _ = tokio::time::timeout(Duration::from_secs(2), task_b).await;
         });
+    }
+
+    #[test]
+    fn merge_peer_multiaddrs_drops_proxy_fake_ip_tun_addresses() {
+        let fresh: Vec<Multiaddr> = [
+            "/ip4/198.18.0.1/tcp/31774",
+            "/ip4/198.19.255.254/tcp/31774",
+            "/ip4/10.147.20.140/tcp/31774",
+            "/ip4/192.168.3.12/tcp/31774",
+            "/ip4/127.0.0.1/tcp/31774",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let merged = merge_peer_multiaddrs(None, &[], &fresh, true);
+        let texts: Vec<String> = merged.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "/ip4/192.168.3.12/tcp/31774".to_string(),
+                "/ip4/10.147.20.140/tcp/31774".to_string(),
+            ]
+        );
     }
 }

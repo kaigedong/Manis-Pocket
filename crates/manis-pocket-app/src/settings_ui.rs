@@ -696,6 +696,10 @@ impl SettingsView {
                     cx.listener(|this, checked, _, cx| {
                         this.settings.sync_enabled = *checked;
                         this.save();
+                        crate::sync_runtime::sync_with_settings(
+                            this.history.clone(),
+                            &this.settings,
+                        );
                         cx.notify();
                     }),
                 ));

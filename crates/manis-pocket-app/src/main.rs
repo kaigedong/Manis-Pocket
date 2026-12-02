@@ -743,6 +743,15 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
 
+    // Single-instance guard: a normal second launch toggles the running copy
+    // immediately instead of spinning up a duplicate tray/database/sync swarm.
+    if !open_settings_at_launch
+        && std::env::var_os("MANIS_POCKET_ABOUT").is_none()
+        && ipc::send_toggle(&storage_path())
+    {
+        return std::process::ExitCode::SUCCESS;
+    }
+
     let shared_history =
         Arc::new(HistoryManager::new(storage_path()).expect("open history database"));
     import_legacy_history(&shared_history);
@@ -782,6 +791,16 @@ fn main() -> std::process::ExitCode {
             });
             std::mem::forget(closed);
 
+            // A second launch asks this instance to toggle instead of starting up.
+            // Claim the control socket before creating a tray icon so a racing
+            // second launch exits cleanly without flashing a duplicate status item.
+            let (ipc_tx, mut ipc_rx) = futures::channel::mpsc::unbounded();
+            if !ipc::listen(&storage_path(), ipc_tx.clone()) {
+                eprintln!("[ipc] another Manis Pocket instance is already running; exiting");
+                cx.quit();
+                return;
+            }
+
             // The tray only reports intent; the window handling stays here.
             let (tray_tx, mut tray_rx) = futures::channel::mpsc::unbounded();
             // `showInStatusBar == false` means the app lives only behind its shortcut.
@@ -789,10 +808,6 @@ fn main() -> std::process::ExitCode {
             if tray_settings.show_in_status_bar {
                 tray::install(tray_tx, &tray_settings.menu_icon);
             }
-
-            // A second launch asks this instance to toggle instead of starting up.
-            let (ipc_tx, mut ipc_rx) = futures::channel::mpsc::unbounded();
-            ipc::listen(&storage_path(), ipc_tx.clone());
 
             // Local JSON Control API (`agent.sock`, 0o600) for CLI & MCP tools.
             let refresh_tx = ipc_tx;
@@ -805,6 +820,10 @@ fn main() -> std::process::ExitCode {
             );
 
             start_clipboard_capture(cx, history(), storage_path());
+            // Start the process-wide P2P sync engine once at launch so discovery
+            // works even before any popup window is opened, and opening/closing
+            // the popup never leaks duplicate libp2p swarms.
+            sync_runtime::ensure_started(history(), &tray_settings);
 
             let updater_store = updater::init(cx);
             updater_store.update(cx, |updater, cx| updater.maybe_auto_check(cx));

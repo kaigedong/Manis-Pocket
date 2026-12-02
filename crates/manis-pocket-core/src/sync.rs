@@ -618,7 +618,15 @@ impl SyncEngine {
     pub fn stop(&self) {
         let _ = self.command_tx.send(SyncCommand::Shutdown);
     }
+}
 
+impl Drop for SyncEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl SyncEngine {
     fn send(&self, cmd: SyncCommand) {
         if let Err(e) = self.command_tx.send(cmd) {
             log::error!(
@@ -1267,7 +1275,11 @@ fn record_listening_ipv4(hosts: &Arc<Mutex<Vec<String>>>, multiaddr: &str) {
     let Some(ip) = ipv4 else {
         return;
     };
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_link_local()
+        || matches!(ip.octets(), [198, 18 | 19, ..])
+    {
         return;
     }
     let ip_str = ip.to_string();

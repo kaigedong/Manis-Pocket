@@ -381,6 +381,18 @@ impl HistoryManager {
         device_id: String,
         observer: Arc<dyn ClipboardObserver>,
     ) -> Result<(), CoreError> {
+        // Stop any existing engine before binding a fresh swarm so re-starting
+        // never leaks sockets or leaves duplicate libp2p swarms competing on
+        // the same listen port.
+        {
+            let mut guard = self
+                .sync_engine
+                .lock()
+                .map_err(|e| CoreError::Sync { msg: e.to_string() })?;
+            if let Some(prev) = guard.take() {
+                prev.stop();
+            }
+        }
         let (stored_keypair, paired_records) = {
             let storage = self
                 .storage

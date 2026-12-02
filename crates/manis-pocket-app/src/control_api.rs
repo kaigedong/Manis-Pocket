@@ -1139,7 +1139,7 @@ fn handle_peers(
             .map(|pending| PendingPairingData {
                 peer_id: pending.peer_id,
                 display_name: pending.display_name,
-                requires_human_pin_confirmation: true,
+                requires_human_pin_confirmation: !pending.outgoing,
             })
             .collect();
         (sync.listening, discovered, pending)

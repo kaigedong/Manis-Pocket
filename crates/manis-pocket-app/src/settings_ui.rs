@@ -738,6 +738,50 @@ impl SettingsView {
                     let reject_peer = pending.peer_id.clone();
                     let accept_history = self.history.clone();
                     let reject_history = self.history.clone();
+                    let peer_label = if pending.display_name.is_empty() {
+                        pending.peer_id.clone()
+                    } else {
+                        pending.display_name.clone()
+                    };
+                    let mut buttons = h_flex().gap_2();
+                    if !pending.outgoing {
+                        buttons = buttons.child(
+                            div()
+                                .id(accept_id)
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(4.0))
+                                .bg(gpui::rgb(0x0A84FF))
+                                .text_color(gpui::white())
+                                .text_xs()
+                                .cursor_pointer()
+                                .child("接受")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    accept_history.sync_accept_pairing(
+                                        accept_peer.clone(),
+                                        accept_pin.clone(),
+                                    );
+                                    crate::sync_runtime::forget_pairing(&accept_peer);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    buttons = buttons.child(
+                        div()
+                            .id(reject_id)
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .bg(gpui::black().opacity(0.06))
+                            .text_xs()
+                            .cursor_pointer()
+                            .child(if pending.outgoing { "取消" } else { "拒绝" })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                reject_history.sync_reject_pairing(reject_peer.clone());
+                                crate::sync_runtime::forget_pairing(&reject_peer);
+                                cx.notify();
+                            })),
+                    );
                     rows.push(
                         div()
                             .w_full()
@@ -747,66 +791,18 @@ impl SettingsView {
                             .child(
                                 v_flex()
                                     .gap_1()
-                                    .child(div().text_sm().child(format!(
-                                        "{} 请求配对",
-                                        if pending.display_name.is_empty() {
-                                            pending.peer_id.clone()
-                                        } else {
-                                            pending.display_name.clone()
-                                        }
-                                    )))
+                                    .child(div().text_sm().child(if pending.outgoing {
+                                        format!("正在等待 {peer_label} 确认配对")
+                                    } else {
+                                        format!("{peer_label} 请求配对")
+                                    }))
                                     .child(
                                         div()
                                             .text_xl()
                                             .text_color(gpui::rgb(0x0A84FF))
                                             .child(pending.pin.clone()),
                                     )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .id(accept_id)
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded(px(4.0))
-                                                    .bg(gpui::rgb(0x0A84FF))
-                                                    .text_color(gpui::white())
-                                                    .text_xs()
-                                                    .cursor_pointer()
-                                                    .child("接受")
-                                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                                        accept_history.sync_accept_pairing(
-                                                            accept_peer.clone(),
-                                                            accept_pin.clone(),
-                                                        );
-                                                        crate::sync_runtime::forget_pairing(
-                                                            &accept_peer,
-                                                        );
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(reject_id)
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded(px(4.0))
-                                                    .bg(gpui::black().opacity(0.06))
-                                                    .text_xs()
-                                                    .cursor_pointer()
-                                                    .child("拒绝")
-                                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                                        reject_history.sync_reject_pairing(
-                                                            reject_peer.clone(),
-                                                        );
-                                                        crate::sync_runtime::forget_pairing(
-                                                            &reject_peer,
-                                                        );
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    ),
+                                    .child(buttons),
                             )
                             .into_any_element(),
                     );

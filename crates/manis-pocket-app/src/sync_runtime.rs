@@ -60,12 +60,16 @@ pub(crate) struct DiscoveredPeer {
     pub(crate) lan_host: Option<String>,
 }
 
-/// A pairing request waiting for the user to compare the code and answer.
+/// A pairing request waiting for the user (or the remote peer) to confirm.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingPairing {
     pub(crate) peer_id: String,
     pub(crate) display_name: String,
     pub(crate) pin: String,
+    /// `true` when this device initiated the pairing (already auto-confirmed
+    /// locally, waiting for the remote peer to accept); `false` when the remote
+    /// peer initiated and expects us to click Accept/Reject.
+    pub(crate) outgoing: bool,
 }
 
 /// What the engine last reported, so the settings window can say whether sync is
@@ -393,22 +397,33 @@ impl ClipboardObserver for AppObserver {
     }
 
     fn on_pairing_request(&self, peer_id: String, display_name: String, pin: String) {
-        eprintln!("[sync] pairing request from {display_name} ({peer_id}) pin={pin}");
-        if take_request(&peer_id) {
+        let outgoing = take_request(&peer_id);
+        eprintln!(
+            "[sync] pairing request ({}) with {display_name} ({peer_id}) pin={pin}",
+            if outgoing { "outgoing" } else { "incoming" }
+        );
+        if outgoing {
             // We started this pairing, so confirm our own side immediately; the
             // peer still has to accept on its own.
             self.history
                 .sync_accept_pairing(peer_id.clone(), pin.clone());
             eprintln!("[sync] auto-confirmed our side of the pairing with {peer_id}");
         }
-        if let Ok(mut list) = PENDING.lock()
-            && !list.iter().any(|pending| pending.peer_id == peer_id)
-        {
-            list.push(PendingPairing {
-                peer_id: peer_id.clone(),
-                display_name: display_name.clone(),
-                pin: pin.clone(),
-            });
+        if let Ok(mut list) = PENDING.lock() {
+            if let Some(existing) = list.iter_mut().find(|pending| pending.peer_id == peer_id) {
+                if !display_name.is_empty() {
+                    existing.display_name = display_name.clone();
+                }
+                existing.pin = pin.clone();
+                existing.outgoing = outgoing;
+            } else {
+                list.push(PendingPairing {
+                    peer_id: peer_id.clone(),
+                    display_name: display_name.clone(),
+                    pin: pin.clone(),
+                    outgoing,
+                });
+            }
         }
         self.notify(SyncNotice::PairingRequest {
             peer_id,
@@ -419,10 +434,26 @@ impl ClipboardObserver for AppObserver {
 
     fn on_pairing_complete(&self, peer_id: String, success: bool) {
         eprintln!("[sync] pairing with {peer_id} complete: {success}");
+        let known_name = PENDING
+            .lock()
+            .ok()
+            .and_then(|list| {
+                list.iter()
+                    .find(|p| p.peer_id == peer_id && !p.display_name.trim().is_empty())
+                    .map(|p| p.display_name.clone())
+            })
+            .or_else(|| {
+                DISCOVERED.lock().ok().and_then(|list| {
+                    list.iter()
+                        .find(|p| p.peer_id == peer_id && !p.display_name.trim().is_empty())
+                        .map(|p| p.display_name.clone())
+                })
+            });
+        forget_pairing(&peer_id);
         if success {
             // The engine holds pairs in memory only; without persisting it a
             // restart would silently drop the peer.
-            let name = peer_id.clone();
+            let name = known_name.unwrap_or_else(|| peer_id.clone());
             self.history.save_paired_peer(peer_id, name, false);
         }
         self.notify(SyncNotice::PeersChanged);
@@ -722,6 +753,7 @@ mod tests {
                 peer_id: peer_id.into(),
                 display_name: "Phone".into(),
                 pin: "123456".into(),
+                outgoing: false,
             });
         }
         forget_pairing(peer_id);
@@ -730,5 +762,36 @@ mod tests {
                 .iter()
                 .all(|pending| pending.peer_id != peer_id)
         );
+    }
+
+    #[test]
+    fn outgoing_pairing_updates_pin_and_clears_on_completion() {
+        let (history, observer, _rx) = observer();
+        let peer_id = "test-peer-outgoing";
+        forget_pairing(peer_id);
+        remember_pairing(peer_id);
+        observer.on_pairing_request(peer_id.into(), "LinuxDesktop".into(), "111111".into());
+        let first = pending_pairings()
+            .into_iter()
+            .find(|p| p.peer_id == peer_id)
+            .expect("pending outgoing pairing");
+        assert!(first.outgoing);
+        assert_eq!(first.pin, "111111");
+
+        // A second request with a fresh PIN must replace the stale PIN instead of keeping 111111.
+        remember_pairing(peer_id);
+        observer.on_pairing_request(peer_id.into(), "LinuxDesktop".into(), "222222".into());
+        let second = pending_pairings()
+            .into_iter()
+            .find(|p| p.peer_id == peer_id)
+            .expect("updated pending pairing");
+        assert!(second.outgoing);
+        assert_eq!(second.pin, "222222");
+
+        // Completion removes the pending banner and persists the real display name.
+        observer.on_pairing_complete(peer_id.into(), true);
+        assert!(pending_pairings().iter().all(|p| p.peer_id != peer_id));
+        let paired = history.get_paired_peers();
+        assert!(paired.iter().any(|row| row.contains("LinuxDesktop")));
     }
 }

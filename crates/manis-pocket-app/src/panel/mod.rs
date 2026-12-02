@@ -415,6 +415,7 @@ impl HistoryPanel {
     }
 
     pub(crate) fn reject_pairing(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        self.history.sync_reject_pairing(peer_id.clone());
         sync_runtime::forget_pairing(&peer_id);
         self.device_snapshot = load_device_snapshot(&self.history);
         cx.notify();
@@ -2024,9 +2025,12 @@ impl HistoryPanel {
 
 impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The floating popup hugs its content up to `window_height`; standalone
-        // hub windows stay user-resizable.
-        if self.mode == PanelMode::Popup {
+        // The floating popup hugs its content up to `window_height` on macOS/Windows.
+        // On Linux (especially tiling Wayland compositors like Hyprland/Sway), the
+        // compositor owns window geometry; forcing `window.resize(desired)` inside
+        // render shrinks the GPUI surface smaller than the tiled slot and exposes
+        // transparent wallpaper along the right/bottom edge.
+        if !cfg!(target_os = "linux") && self.mode == PanelMode::Popup {
             let desired = self.desired_size();
             let current = window.viewport_size();
             if std::env::var("MANIS_POCKET_SIZE_LOG").is_ok() {
@@ -2057,6 +2061,7 @@ impl Render for HistoryPanel {
             .as_ref()
             .and_then(|store| updater::header_update_pill(store, cx));
         let is_popup = self.mode == PanelMode::Popup;
+        let use_floating_chrome = is_popup && !cfg!(target_os = "linux");
         let show_preview = self.preview_open && self.active_tab == PanelTab::Clipboard;
 
         let active_card_body = match self.active_tab {
@@ -2113,7 +2118,7 @@ impl Render for HistoryPanel {
             .bg(gpui::white())
             .overflow_hidden()
             .text_color(gpui::rgb(tabs::INK_PRIMARY));
-        if is_popup {
+        if use_floating_chrome {
             shell = shell
                 .corner_radii(gpui::Corners::all(px(10.0)))
                 .border_1()
@@ -2138,7 +2143,7 @@ impl Render for HistoryPanel {
                         self.total_chat_unread(),
                         self.active_shares_count(),
                         self.device_snapshot.badge_count(),
-                        self.device_snapshot.pending.len(),
+                        self.device_snapshot.incoming_pending_count(),
                         cx,
                     )),
             )
@@ -2258,7 +2263,7 @@ impl Render for HistoryPanel {
                 }
             }));
 
-        if is_popup {
+        if use_floating_chrome {
             // Room for the card's shadow; the window itself is transparent so
             // the rounded corners actually show the desktop behind them.
             root = root.p_2();

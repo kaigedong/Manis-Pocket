@@ -122,6 +122,11 @@ impl DeviceSnapshot {
     pub(crate) fn badge_count(&self) -> usize {
         self.paired.len() + self.discovered_unpaired.len()
     }
+
+    /// Number of incoming pairing requests waiting for our explicit acceptance.
+    pub(crate) fn incoming_pending_count(&self) -> usize {
+        self.pending.iter().filter(|p| !p.outgoing).count()
+    }
 }
 
 /// Decodes and caches the embedded Manis Pocket brand mark once for the header.
@@ -301,7 +306,8 @@ pub(crate) fn render_devices_tab(
         );
     }
 
-    // 1. Pending pairing requests (actionable inline).
+    // 1. Pending pairing requests: distinguish outgoing ("waiting for peer")
+    // from incoming ("peer asked to pair with us").
     for request in &snapshot.pending {
         let accept_id = request.peer_id.clone();
         let accept_pin = request.pin.clone();
@@ -311,6 +317,57 @@ pub(crate) fn render_devices_tab(
         } else {
             request.display_name.clone()
         };
+        let (heading, subtitle) = if request.outgoing {
+            (
+                format!("等待对方确认 · {title}"),
+                format!("请在对端核对验证码 {} 并点击接受", request.pin),
+            )
+        } else {
+            (
+                format!("配对请求 · {title}"),
+                format!("验证码：{}", request.pin),
+            )
+        };
+        let mut action_row = h_flex().gap_1p5();
+        if !request.outgoing {
+            action_row = action_row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "pair-accept-{}",
+                        request.peer_id
+                    )))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(gpui::rgb(ACCENT_BLUE))
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(gpui::white())
+                    .cursor_pointer()
+                    .child("接受")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.accept_pairing(accept_id.clone(), accept_pin.clone(), cx);
+                    })),
+            );
+        }
+        action_row = action_row.child(
+            div()
+                .id(SharedString::from(format!(
+                    "pair-reject-{}",
+                    request.peer_id
+                )))
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .bg(gpui::black().opacity(0.06))
+                .text_size(px(11.5))
+                .text_color(gpui::rgb(INK_PRIMARY))
+                .cursor_pointer()
+                .child(if request.outgoing { "取消" } else { "拒绝" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.reject_pairing(reject_id.clone(), cx);
+                })),
+        );
         content = content.child(
             h_flex()
                 .w_full()
@@ -331,56 +388,16 @@ pub(crate) fn render_devices_tab(
                                 .text_size(px(13.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(gpui::rgb(INK_PRIMARY))
-                                .child(SharedString::from(format!("配对请求 · {title}"))),
+                                .child(SharedString::from(heading)),
                         )
                         .child(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(gpui::rgb(INK_MUTED))
-                                .child(SharedString::from(format!("验证码：{}", request.pin))),
+                                .child(SharedString::from(subtitle)),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "pair-accept-{}",
-                                    request.peer_id
-                                )))
-                                .px_2p5()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(gpui::rgb(ACCENT_BLUE))
-                                .text_size(px(11.5))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(gpui::white())
-                                .cursor_pointer()
-                                .child("接受")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.accept_pairing(accept_id.clone(), accept_pin.clone(), cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "pair-reject-{}",
-                                    request.peer_id
-                                )))
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(gpui::black().opacity(0.06))
-                                .text_size(px(11.5))
-                                .text_color(gpui::rgb(INK_PRIMARY))
-                                .cursor_pointer()
-                                .child("拒绝")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.reject_pairing(reject_id.clone(), cx);
-                                })),
-                        ),
-                ),
+                .child(action_row),
         );
     }
 
@@ -723,10 +740,48 @@ pub(crate) fn render_devices_tab(
         content = content.child(section_label("附近发现"));
         for peer in &snapshot.discovered_unpaired {
             let peer_id = peer.peer_id.clone();
+            let pending_for_peer = snapshot
+                .pending
+                .iter()
+                .find(|req| req.peer_id == peer.peer_id);
             let title = if peer.display_name.trim().is_empty() {
                 crate::peers::short_peer_id(&peer.peer_id)
             } else {
                 peer.display_name.clone()
+            };
+            let action_el = if let Some(req) = pending_for_peer {
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(6.0))
+                    .bg(gpui::black().opacity(0.05))
+                    .text_size(px(11.5))
+                    .text_color(gpui::rgb(INK_MUTED))
+                    .child(if req.outgoing {
+                        "等待确认…"
+                    } else {
+                        "待处理"
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .id(SharedString::from(format!(
+                        "discover-pair-{}",
+                        peer.peer_id
+                    )))
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded(px(6.0))
+                    .bg(gpui::rgb(ACCENT_BLUE))
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(gpui::white())
+                    .cursor_pointer()
+                    .child("配对")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_pairing(peer_id.clone(), cx);
+                    }))
+                    .into_any_element()
             };
             content = content.child(
                 h_flex()
@@ -766,25 +821,7 @@ pub(crate) fn render_devices_tab(
                                 &peer.peer_id,
                             ))),
                     )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "discover-pair-{}",
-                                peer.peer_id
-                            )))
-                            .px_2p5()
-                            .py_0p5()
-                            .rounded(px(6.0))
-                            .bg(gpui::rgb(ACCENT_BLUE))
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(gpui::white())
-                            .cursor_pointer()
-                            .child("配对")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_pairing(peer_id.clone(), cx);
-                            })),
-                    ),
+                    .child(action_el),
             );
         }
     }

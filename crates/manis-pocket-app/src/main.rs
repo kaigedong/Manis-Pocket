@@ -498,7 +498,11 @@ fn open_panel_at(cx: &mut App, anchor: Option<tray::TrayAnchor>) {
             // but was hidden behind the panel. Floating uses level 3, still above
             // ordinary windows.
             kind: WindowKind::Floating,
-            window_background: WindowBackgroundAppearance::Transparent,
+            window_background: if cfg!(target_os = "linux") {
+                WindowBackgroundAppearance::Opaque
+            } else {
+                WindowBackgroundAppearance::Transparent
+            },
             // The SwiftUI panel has no titlebar and no traffic lights.
             // `titlebar: None` leaves the window unshowable on macOS, so the
             // titlebar stays transparent and the buttons are moved off-window.
@@ -510,9 +514,10 @@ fn open_panel_at(cx: &mut App, anchor: Option<tray::TrayAnchor>) {
             // Matches the GTK build's app id so compositor rules and the
             // window list treat both versions the same.
             app_id: Some("io.github.kaigedong.ManisPocket".to_string()),
-            // A fixed-size panel, like the SwiftUI build: no resize, no drag,
-            // nothing to minimise.
-            is_resizable: false,
+            // A fixed-size panel on macOS/Windows; resizable on Linux so tiling
+            // Wayland compositors (Hyprland/Sway) can fit it cleanly without
+            // transparent margins.
+            is_resizable: cfg!(target_os = "linux"),
             is_movable: false,
             is_minimizable: false,
             ..Default::default()

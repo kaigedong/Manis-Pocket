@@ -386,7 +386,8 @@ mod macos {
             config.setHeight(dst_h as usize);
             config.setScalesToFit(true);
             config.setShowsCursor(true);
-            config.setQueueDepth(3);
+            // Minimal double-buffering cuts capture queue latency by one full frame (~16.7ms).
+            config.setQueueDepth(2);
             config.setPixelFormat(PIXEL_FORMAT_NV12_VIDEO_RANGE);
             config.setMinimumFrameInterval(CMTime {
                 value: 1,

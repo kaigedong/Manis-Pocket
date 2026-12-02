@@ -247,42 +247,62 @@ impl ScreenViewerView {
     ) -> Self {
         let stop_for_tick = stop_flag.clone();
         cx.spawn(async move |this, cx| {
-            while let Some(event) = rx.next().await {
+            while let Some(first_event) = rx.next().await {
+                // Coalesce any burst of pending frames so GPUI always uploads and paints
+                // ONLY the absolute newest frame (zero UI queue latency).
+                let mut latest_frame = None;
+                let mut latest_status = None;
+                let mut latest_stopped = None;
+
+                let mut apply_raw = |ev: StreamEvent| match ev {
+                    StreamEvent::Frame {
+                        image,
+                        width,
+                        height,
+                        route_label,
+                        fps,
+                        rtt_ms,
+                        decode_ms,
+                    } => {
+                        latest_frame =
+                            Some((image, width, height, route_label, fps, rtt_ms, decode_ms));
+                    }
+                    StreamEvent::Status(msg) => latest_status = Some(msg),
+                    StreamEvent::Stopped(reason) => latest_stopped = Some(reason),
+                };
+
+                apply_raw(first_event);
+                while let Ok(queued) = rx.try_recv() {
+                    apply_raw(queued);
+                }
+
                 let alive = this.update(cx, |view, cx| {
-                    match event {
-                        StreamEvent::Frame {
-                            image,
-                            width,
-                            height,
-                            route_label,
-                            fps,
-                            rtt_ms,
-                            decode_ms,
-                        } => {
-                            // Explicitly evict the replaced frame from GPUI's GPU sprite atlas
-                            // so 60 FPS video never leaks VRAM.
-                            if let Some(old) = view.frame.replace(image) {
-                                cx.drop_image(old, None);
-                            }
-                            let now = Instant::now();
-                            view.frame_timestamps.push_back(now);
-                            view.prune_and_update_fps(now, fps);
-                            view.resolution = Some((width, height));
-                            view.route_label = route_label;
-                            if let Some(r) = rtt_ms {
-                                view.rtt_ms = Some(r);
-                            }
-                            view.decode_ms = decode_ms;
-                            view.frame_count = view.frame_count.saturating_add(1);
-                            view.status_text = "连接中".to_string();
+                    if let Some((image, width, height, route_label, fps, rtt_ms, decode_ms)) =
+                        latest_frame
+                    {
+                        // Explicitly evict the replaced frame from GPUI's GPU sprite atlas
+                        // so 60 FPS video never leaks VRAM.
+                        if let Some(old) = view.frame.replace(image) {
+                            cx.drop_image(old, None);
                         }
-                        StreamEvent::Status(msg) => {
-                            view.status_text = msg;
+                        let now = Instant::now();
+                        view.frame_timestamps.push_back(now);
+                        view.prune_and_update_fps(now, fps);
+                        view.resolution = Some((width, height));
+                        view.route_label = route_label;
+                        if let Some(r) = rtt_ms {
+                            view.rtt_ms = Some(r);
                         }
-                        StreamEvent::Stopped(reason) => {
-                            view.status_text = reason;
-                            view.stopped = true;
-                        }
+                        view.decode_ms = decode_ms;
+                        view.frame_count = view.frame_count.saturating_add(1);
+                        view.status_text = "连接中".to_string();
+                    }
+                    if let Some(msg) = latest_status {
+                        view.status_text = msg;
+                    }
+                    if let Some(reason) = latest_stopped {
+                        view.status_text = reason;
+                        view.stopped = true;
                     }
                     cx.notify();
                 });

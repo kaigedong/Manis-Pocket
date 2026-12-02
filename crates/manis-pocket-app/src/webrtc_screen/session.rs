@@ -144,7 +144,8 @@ impl WebRtcHostSession {
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let force_keyframe = Arc::new(AtomicBool::new(true));
-        let (frame_tx, frame_rx) = mpsc::channel::<EncodedVideoFrame>(4);
+        // Tight 2-frame buffer prevents stale encoded frames from adding latency.
+        let (frame_tx, frame_rx) = mpsc::channel::<EncodedVideoFrame>(2);
 
         let capture = capture::start_encoded_capture(
             DEFAULT_TARGET_FPS,
@@ -529,7 +530,7 @@ impl WebRtcViewerSession {
                             if dc_loop.send_text(format!("ping:{ts}")).await.is_err() {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            tokio::time::sleep(Duration::from_millis(300)).await;
                         }
                     })
                 }));
@@ -552,7 +553,8 @@ impl WebRtcViewerSession {
             let paused_inner = paused_track.clone();
             Box::pin(async move {
                 let ssrc = track.ssrc();
-                let (au_tx, au_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+                // Keep decode queue bounded to 2 access units (~33ms max) so latency never drifts.
+                let (au_tx, au_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
                 let (pli_tx, mut pli_rx) = mpsc::channel::<()>(4);
 
                 // Dedicated blocking H.264 decode + SIMD BGRA thread (keeps Tokio free!).
@@ -645,7 +647,7 @@ impl WebRtcViewerSession {
                         if pli_rx.recv().await.is_none() {
                             break;
                         }
-                        if last_pli.elapsed() < Duration::from_millis(350) {
+                        if last_pli.elapsed() < Duration::from_millis(150) {
                             continue;
                         }
                         last_pli = Instant::now();

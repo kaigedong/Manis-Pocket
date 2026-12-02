@@ -24,8 +24,8 @@ use openh264::formats::YUVSource;
 use yuvutils_rs::{YuvConversionMode, YuvPlanarImageMut, bgra_to_yuv420};
 use yuvutils_rs::{YuvPlanarImage, YuvRange, YuvStandardMatrix, yuv420_to_bgra};
 
-/// Default target bitrate for crisp 1080p60 desktop text (6 Mbps).
-pub(crate) const DEFAULT_TARGET_BITRATE_BPS: u32 = 6_000_000;
+/// Default target bitrate for crisp 1080p60 desktop text (8 Mbps).
+pub(crate) const DEFAULT_TARGET_BITRATE_BPS: u32 = 8_000_000;
 
 /// Annex-B 4-byte NALU start code.
 #[cfg(target_os = "macos")]
@@ -121,7 +121,6 @@ pub(crate) fn contains_keyframe_nalu(annexb: &[u8]) -> bool {
 /// Cross-platform H.264 decoder producing packed `BGRA` frames directly for GPUI.
 pub(crate) struct H264Decoder {
     decoder: Decoder,
-    bgra_scratch: Vec<u8>,
 }
 
 impl H264Decoder {
@@ -131,13 +130,11 @@ impl H264Decoder {
         let api = openh264::OpenH264API::from_source();
         let decoder = Decoder::with_api_config(api, config)
             .map_err(|e| format!("failed to initialize OpenH264 decoder: {e}"))?;
-        Ok(Self {
-            decoder,
-            bgra_scratch: Vec::new(),
-        })
+        Ok(Self { decoder })
     }
 
-    /// Decodes one Annex-B H.264 access unit and converts the YUV420p output to `BGRA` via SIMD.
+    /// Decodes one Annex-B H.264 access unit and converts the YUV420p output directly
+    /// into an owned `BGRA` buffer (zero extra 8 MB frame copy).
     pub(crate) fn decode_annexb(
         &mut self,
         annexb: &[u8],
@@ -166,11 +163,10 @@ impl H264Decoder {
             height: h as u32,
         };
 
-        let byte_len = w * h * 4;
-        self.bgra_scratch.resize(byte_len, 0);
+        let mut bgra = vec![0u8; w * h * 4];
         yuv420_to_bgra(
             &planar,
-            &mut self.bgra_scratch,
+            &mut bgra,
             (w * 4) as u32,
             YuvRange::Limited,
             YuvStandardMatrix::Bt709,
@@ -180,7 +176,7 @@ impl H264Decoder {
         Ok(Some(DecodedBgraFrame {
             width: w as u32,
             height: h as u32,
-            bgra: self.bgra_scratch.clone(),
+            bgra,
         }))
     }
 }
@@ -446,6 +442,8 @@ pub(crate) mod videotoolbox {
         static kVTCompressionPropertyKey_RealTime: CFStringRef;
         static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
         static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
+        static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
+        static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: CFStringRef;
         static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
         static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
         static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
@@ -453,6 +451,7 @@ pub(crate) mod videotoolbox {
         static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
         static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
         static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
+        static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: CFStringRef;
         static kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel: CFStringRef;
         static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
@@ -522,21 +521,36 @@ pub(crate) mod videotoolbox {
             }));
 
             let mut session: VTCompressionSessionRef = ptr::null_mut();
-            // SAFETY: All pointers are valid; `ctx` stays alive until after
-            // `VTCompressionSessionInvalidate` in `Drop`.
+            // SAFETY: Enable Apple Silicon's dedicated ultra-low-latency rate control mode
+            // (macOS 11.3+); `ctx` stays alive until after `VTCompressionSessionInvalidate`.
             let status = unsafe {
-                VTCompressionSessionCreate(
+                let spec_keys =
+                    [kVTVideoEncoderSpecification_EnableLowLatencyRateControl.cast::<c_void>()];
+                let spec_vals = [kCFBooleanTrue.cast::<c_void>()];
+                let encoder_spec = CFDictionaryCreate(
+                    ptr::null(),
+                    spec_keys.as_ptr(),
+                    spec_vals.as_ptr(),
+                    1,
+                    &raw const kCFTypeDictionaryKeyCallBacks,
+                    &raw const kCFTypeDictionaryValueCallBacks,
+                );
+                let res = VTCompressionSessionCreate(
                     ptr::null(),
                     even_w,
                     even_h,
                     K_CM_VIDEO_CODEC_TYPE_H264,
-                    ptr::null(),
+                    encoder_spec,
                     ptr::null(),
                     ptr::null(),
                     Some(vt_output_callback),
                     ctx.cast::<c_void>(),
                     &mut session,
-                )
+                );
+                if !encoder_spec.is_null() {
+                    CFRelease(encoder_spec);
+                }
+                res
             };
             if status != 0 || session.is_null() {
                 // SAFETY: Session creation failed so VideoToolbox never stored `ctx`.
@@ -560,6 +574,13 @@ pub(crate) mod videotoolbox {
                     kVTCompressionPropertyKey_AllowFrameReordering,
                     kCFBooleanFalse,
                 );
+                let _ = VTSessionSetProperty(
+                    session,
+                    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                    kCFBooleanTrue,
+                );
+                // Zero lookahead delay: emit every compressed frame immediately.
+                set_cf_i32(session, kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
                 let _ = VTSessionSetProperty(
                     session,
                     kVTCompressionPropertyKey_ProfileLevel,

@@ -1130,7 +1130,99 @@ impl HistoryManager {
                 .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
             storage.upsert_conversation(&conv)?;
         }
-        let mut wire_members = unique_members.clone();
+        self.broadcast_group_metadata(&conv);
+        Ok(conv)
+    }
+
+    /// Renames an existing group conversation locally and broadcasts the updated
+    /// group metadata to every member peer when the sync engine is running.
+    pub fn rename_group_conversation(
+        &self,
+        conversation_id: &str,
+        new_title: &str,
+    ) -> Result<Conversation, CoreError> {
+        let clean_title = new_title.trim();
+        if clean_title.is_empty() {
+            return Err(CoreError::InvalidArg {
+                msg: "group title cannot be empty".into(),
+            });
+        }
+        let mut conv =
+            self.get_conversation(conversation_id)?
+                .ok_or_else(|| CoreError::InvalidArg {
+                    msg: format!("unknown conversation: {conversation_id}"),
+                })?;
+        if conv.kind != ConversationKind::Group {
+            return Err(CoreError::InvalidArg {
+                msg: "only group conversations can be renamed".into(),
+            });
+        }
+        conv.title = clean_title.to_string();
+        conv.updated_at = chrono::Utc::now().timestamp_millis();
+        {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            storage.upsert_conversation(&conv)?;
+        }
+        self.broadcast_group_metadata(&conv);
+        Ok(conv)
+    }
+
+    /// Adds one or more remote peers to an existing group conversation and broadcasts
+    /// the updated roster and title to all group members.
+    pub fn add_group_members(
+        &self,
+        conversation_id: &str,
+        new_member_peer_ids: &[String],
+    ) -> Result<Conversation, CoreError> {
+        let mut conv =
+            self.get_conversation(conversation_id)?
+                .ok_or_else(|| CoreError::InvalidArg {
+                    msg: format!("unknown conversation: {conversation_id}"),
+                })?;
+        if conv.kind != ConversationKind::Group {
+            return Err(CoreError::InvalidArg {
+                msg: "only group conversations can add members".into(),
+            });
+        }
+        let local_id = self.local_peer_id();
+        let mut added = 0usize;
+        for peer in new_member_peer_ids {
+            let trimmed = peer.trim();
+            if trimmed.is_empty() || local_id.as_deref() == Some(trimmed) {
+                continue;
+            }
+            if !conv
+                .member_peer_ids
+                .iter()
+                .any(|existing| existing == trimmed)
+            {
+                conv.member_peer_ids.push(trimmed.to_string());
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return Err(CoreError::InvalidArg {
+                msg: "no new remote peers to add".into(),
+            });
+        }
+        conv.updated_at = chrono::Utc::now().timestamp_millis();
+        {
+            let storage = self
+                .storage
+                .lock()
+                .map_err(|e| CoreError::Storage { msg: e.to_string() })?;
+            storage.upsert_conversation(&conv)?;
+        }
+        self.broadcast_group_metadata(&conv);
+        Ok(conv)
+    }
+
+    fn broadcast_group_metadata(&self, conv: &Conversation) {
+        let local_id = self.local_peer_id();
+        let mut wire_members = conv.member_peer_ids.clone();
         if let Some(local) = local_id
             && !wire_members.iter().any(|m| m == &local)
         {
@@ -1140,14 +1232,13 @@ impl HistoryManager {
             && let Some(engine) = guard.as_ref()
         {
             engine.send_group_sync(
-                unique_members,
+                conv.member_peer_ids.clone(),
                 conv.id.clone(),
                 conv.title.clone(),
                 wire_members,
                 conv.created_at,
             );
         }
-        Ok(conv)
     }
 
     /// Resets the unread counter on `conversation_id` to zero.
@@ -2041,8 +2132,37 @@ mod tests {
         assert_eq!(grp.kind, ConversationKind::Group);
         assert_eq!(grp.member_peer_ids, vec!["peer-linux", "peer-mini"]);
 
+        let renamed = mgr
+            .rename_group_conversation(&grp.id, "  核心开发群  ")
+            .unwrap();
+        assert_eq!(renamed.title, "核心开发群");
+        assert!(mgr.rename_group_conversation(&grp.id, "   ").is_err());
+        assert!(mgr.rename_group_conversation(&dm.id, "非法改名").is_err());
+
+        let expanded = mgr
+            .add_group_members(
+                &grp.id,
+                &["peer-linux".into(), "peer-ipad".into(), "peer-ipad".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            expanded.member_peer_ids,
+            vec!["peer-linux", "peer-mini", "peer-ipad"]
+        );
+        assert!(
+            mgr.add_group_members(&grp.id, &["peer-linux".into()])
+                .is_err()
+        );
+        assert!(
+            mgr.add_group_members(&dm.id, &["peer-ipad".into()])
+                .is_err()
+        );
+
         let convs = mgr.list_conversations().unwrap();
         assert_eq!(convs.len(), 2);
+        let stored_grp = mgr.get_conversation(&grp.id).unwrap().unwrap();
+        assert_eq!(stored_grp.title, "核心开发群");
+        assert_eq!(stored_grp.member_peer_ids.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

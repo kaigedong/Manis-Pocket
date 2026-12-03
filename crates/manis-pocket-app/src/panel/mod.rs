@@ -98,7 +98,7 @@ pub(crate) struct HistoryPanel {
     updater: Option<Entity<updater::UpdateStore>>,
     /// Composer text box for the `对话` tab.
     chat_input: Entity<InputState>,
-    /// Group-name text box inside the inline `+ 拉群` drawer.
+    /// Group-name text box shared by WeChat-style Chat Info (naming a new group or renaming an existing group).
     group_name_input: Entity<InputState>,
     /// Inline address input inside the `设备` tab for adding a LAN / ZeroTier device directly.
     add_peer_input: Entity<InputState>,
@@ -110,9 +110,9 @@ pub(crate) struct HistoryPanel {
     chat_messages: Vec<manis_pocket_core::chat::ChatMessage>,
     /// Local and remote HTTP/WebDAV network file shares (Phase 3).
     file_shares: Vec<manis_pocket_core::chat::FileShare>,
-    /// Whether the inline `+ 拉群` drawer is currently expanded.
-    creating_group: bool,
-    /// Remote peer IDs toggled into the group draft.
+    /// Active WeChat-style Chat Info sub-view inside the current conversation.
+    chat_info_mode: chat::ChatInfoMode,
+    /// Additional remote peer IDs selected when adding devices in Chat Info.
     group_draft_members: Vec<String>,
     /// Expandable WeChat-style tray inside the active chat room (`+` grid / FileShare / KVM).
     chat_panel: chat::ChatComposerPanel,
@@ -120,6 +120,8 @@ pub(crate) struct HistoryPanel {
     share_draft_mode: manis_pocket_core::chat::ShareAccessMode,
     /// Scroll handle for the outer WeChat friend/conversation list.
     chat_list_scroll_handle: gpui::ScrollHandle,
+    /// Scroll handle for the WeChat-style `聊天信息` / `群聊信息` view.
+    chat_info_scroll_handle: gpui::ScrollHandle,
     /// Scroll handle for the `对话` message timeline.
     chat_scroll_handle: gpui::ScrollHandle,
     /// Scroll handle for the `添加好友` tab.
@@ -158,7 +160,7 @@ impl HistoryPanel {
         });
         let group_name_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(SharedString::from("输入群聊名称，例如：设计联调群"))
+                .placeholder(SharedString::from("输入群聊名称（留空则自动命名）"))
         });
         let add_peer_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(SharedString::from(
@@ -274,7 +276,15 @@ impl HistoryPanel {
             window,
             |this: &mut Self, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_group_creation(window, cx);
+                    match this.chat_info_mode {
+                        chat::ChatInfoMode::AddingMembers => {
+                            this.submit_chat_info_add_members(window, cx);
+                        }
+                        chat::ChatInfoMode::RenamingGroup => {
+                            this.submit_group_rename(window, cx);
+                        }
+                        chat::ChatInfoMode::Closed | chat::ChatInfoMode::Overview => {}
+                    }
                 }
             },
         )
@@ -347,11 +357,12 @@ impl HistoryPanel {
             active_conversation_id,
             chat_messages,
             file_shares,
-            creating_group: false,
+            chat_info_mode: chat::ChatInfoMode::Closed,
             group_draft_members: Vec::new(),
             chat_panel: chat::ChatComposerPanel::None,
             share_draft_mode: manis_pocket_core::chat::ShareAccessMode::ReadOnly,
             chat_list_scroll_handle: gpui::ScrollHandle::new(),
+            chat_info_scroll_handle: gpui::ScrollHandle::new(),
             chat_scroll_handle: gpui::ScrollHandle::new(),
             devices_scroll_handle: gpui::ScrollHandle::new(),
             device_status_hint: None,
@@ -525,7 +536,8 @@ impl HistoryPanel {
         match self.history.ensure_dm_conversation(&peer_id, &peer_name) {
             Ok(conv) => {
                 self.active_conversation_id = Some(conv.id);
-                self.creating_group = false;
+                self.chat_info_mode = chat::ChatInfoMode::Closed;
+                self.group_draft_members.clear();
                 self.chat_panel = chat::ChatComposerPanel::None;
                 self.chat_status_hint = None;
                 self.active_tab = PanelTab::Chat;
@@ -552,6 +564,8 @@ impl HistoryPanel {
         cx: &mut Context<Self>,
     ) {
         self.active_conversation_id = Some(conv_id);
+        self.chat_info_mode = chat::ChatInfoMode::Closed;
+        self.group_draft_members.clear();
         self.chat_panel = chat::ChatComposerPanel::None;
         self.chat_status_hint = None;
         self.reload_chat(true);
@@ -564,6 +578,8 @@ impl HistoryPanel {
     /// Returns from the active chat room back to the outer WeChat friend/device list.
     pub(crate) fn back_to_chat_list(&mut self, cx: &mut Context<Self>) {
         self.active_conversation_id = None;
+        self.chat_info_mode = chat::ChatInfoMode::Closed;
+        self.group_draft_members.clear();
         self.chat_panel = chat::ChatComposerPanel::None;
         self.chat_status_hint = None;
         self.chat_messages.clear();
@@ -616,27 +632,66 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    /// Expands or collapses the inline `+ 拉群` drawer.
-    pub(crate) fn toggle_group_creator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.creating_group = !self.creating_group;
+    /// Opens the WeChat-style `聊天信息` / `群聊信息` view for the active conversation.
+    pub(crate) fn open_chat_info(&mut self, cx: &mut Context<Self>) {
+        if self.active_conversation_id.is_none() {
+            return;
+        }
+        self.device_snapshot = load_device_snapshot(&self.history);
+        self.chat_panel = chat::ChatComposerPanel::None;
+        self.chat_info_mode = chat::ChatInfoMode::Overview;
+        self.group_draft_members.clear();
         self.chat_status_hint = None;
-        if self.creating_group {
-            self.device_snapshot = load_device_snapshot(&self.history);
-            self.group_draft_members = self
-                .device_snapshot
-                .paired
-                .iter()
-                .map(|p| p.peer_id.clone())
-                .collect();
+        cx.notify();
+    }
+
+    /// Returns from `聊天信息` / `群聊信息` back to the active chat room.
+    pub(crate) fn close_chat_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_info_mode = chat::ChatInfoMode::Closed;
+        self.group_draft_members.clear();
+        self.chat_status_hint = None;
+        let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Enters the device picker inside `聊天信息` / `群聊信息` (`+` tile).
+    pub(crate) fn start_chat_info_add_members(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conv_id) = self.active_conversation_id.as_deref() else {
+            return;
+        };
+        let is_dm = self
+            .conversations
+            .iter()
+            .find(|c| c.id == conv_id)
+            .is_some_and(|c| c.kind == manis_pocket_core::chat::ConversationKind::Direct);
+
+        self.device_snapshot = load_device_snapshot(&self.history);
+        self.group_draft_members.clear();
+        self.chat_status_hint = None;
+        self.chat_info_mode = chat::ChatInfoMode::AddingMembers;
+        if is_dm {
+            self.group_name_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
             let focus_handle = self.group_name_input.read(cx).focus_handle(cx);
             window.focus(&focus_handle, cx);
-        } else {
-            self.group_draft_members.clear();
         }
         cx.notify();
     }
 
-    /// Toggles whether `peer_id` is included in the new group draft.
+    /// Cancels the member-picker or inline rename sub-mode back to `ChatInfoMode::Overview`.
+    pub(crate) fn cancel_chat_info_submode(&mut self, cx: &mut Context<Self>) {
+        self.chat_info_mode = chat::ChatInfoMode::Overview;
+        self.group_draft_members.clear();
+        self.chat_status_hint = None;
+        cx.notify();
+    }
+
+    /// Toggles whether `peer_id` is selected to be added into the group.
     pub(crate) fn toggle_group_draft_member(&mut self, peer_id: String, cx: &mut Context<Self>) {
         if let Some(pos) = self.group_draft_members.iter().position(|m| m == &peer_id) {
             self.group_draft_members.remove(pos);
@@ -646,37 +701,138 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    /// Persists and broadcasts a new multi-device group conversation.
-    pub(crate) fn submit_group_creation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw_title = self.group_name_input.read(cx).value().to_string();
-        let title = if raw_title.trim().is_empty() {
-            format!("多端群聊 ({})", self.group_draft_members.len() + 1)
-        } else {
-            raw_title.trim().to_string()
+    /// Confirms adding devices from Chat Info:
+    /// - In a 1:1 device chat: creates a new named group combining the current device + selected devices.
+    /// - In an existing group chat: adds the newly selected devices to the group and syncs to all peers.
+    pub(crate) fn submit_chat_info_add_members(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conv) = self
+            .active_conversation_id
+            .as_deref()
+            .and_then(|id| self.conversations.iter().find(|c| c.id == id))
+            .cloned()
+        else {
+            return;
         };
+
         if self.group_draft_members.is_empty() {
-            self.chat_status_hint = Some("请至少选择一台已配对设备".to_string());
+            self.chat_status_hint = Some("请至少选择一台要添加的设备".to_string());
             cx.notify();
             return;
         }
-        match self
-            .history
-            .create_group_conversation(&title, self.group_draft_members.clone())
-        {
-            Ok(conv) => {
-                self.creating_group = false;
-                self.group_draft_members.clear();
+
+        match conv.kind {
+            manis_pocket_core::chat::ConversationKind::Direct => {
+                let mut members: Vec<String> = conv.member_peer_ids.clone();
+                for peer_id in &self.group_draft_members {
+                    if !members.iter().any(|existing| existing == peer_id) {
+                        members.push(peer_id.clone());
+                    }
+                }
+                let raw_title = self.group_name_input.read(cx).value().to_string();
+                let title = if raw_title.trim().is_empty() {
+                    let member_labels: Vec<String> = members
+                        .iter()
+                        .map(|id| {
+                            self.device_snapshot
+                                .paired
+                                .iter()
+                                .find(|p| &p.peer_id == id)
+                                .map(|p| p.label().to_string())
+                                .unwrap_or_else(|| crate::peers::short_peer_id(id))
+                        })
+                        .collect();
+                    chat::default_group_title(&self.settings.sync_device_name, &member_labels)
+                } else {
+                    raw_title.trim().to_string()
+                };
+
+                match self.history.create_group_conversation(&title, members) {
+                    Ok(new_conv) => {
+                        self.chat_info_mode = chat::ChatInfoMode::Closed;
+                        self.group_draft_members.clear();
+                        self.group_name_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        self.active_conversation_id = Some(new_conv.id);
+                        self.chat_status_hint = None;
+                        self.reload_chat(true);
+                        let focus_handle = self.chat_input.read(cx).focus_handle(cx);
+                        window.focus(&focus_handle, cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        self.chat_status_hint = Some(format!("创建群聊失败：{err:?}"));
+                        cx.notify();
+                    }
+                }
+            }
+            manis_pocket_core::chat::ConversationKind::Group => {
+                let added_count = self.group_draft_members.len();
+                match self
+                    .history
+                    .add_group_members(&conv.id, &self.group_draft_members)
+                {
+                    Ok(_) => {
+                        self.chat_info_mode = chat::ChatInfoMode::Overview;
+                        self.group_draft_members.clear();
+                        self.chat_status_hint = Some(format!("已添加 {added_count} 台设备到群聊"));
+                        self.reload_chat(true);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        self.chat_status_hint = Some(format!("添加成员失败：{err:?}"));
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Starts inline group renaming inside `群聊信息`, pre-filling the current group title.
+    pub(crate) fn start_group_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conv) = self
+            .active_conversation_id
+            .as_deref()
+            .and_then(|id| self.conversations.iter().find(|c| c.id == id))
+            .filter(|c| c.kind == manis_pocket_core::chat::ConversationKind::Group)
+            .cloned()
+        else {
+            return;
+        };
+        self.chat_status_hint = None;
+        self.chat_info_mode = chat::ChatInfoMode::RenamingGroup;
+        self.group_name_input
+            .update(cx, |input, cx| input.set_value(conv.title, window, cx));
+        let focus_handle = self.group_name_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Saves the edited group title locally and broadcasts it to all group members.
+    pub(crate) fn submit_group_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conv_id) = self.active_conversation_id.clone() else {
+            return;
+        };
+        let new_title = self.group_name_input.read(cx).value().trim().to_string();
+        if new_title.is_empty() {
+            self.chat_status_hint = Some("群聊名称不能为空".to_string());
+            cx.notify();
+            return;
+        }
+        match self.history.rename_group_conversation(&conv_id, &new_title) {
+            Ok(_) => {
+                self.chat_info_mode = chat::ChatInfoMode::Overview;
                 self.group_name_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
-                self.active_conversation_id = Some(conv.id);
-                self.chat_status_hint = None;
+                self.chat_status_hint = Some("群聊名称已更新并同步给群成员".to_string());
                 self.reload_chat(true);
-                let focus_handle = self.chat_input.read(cx).focus_handle(cx);
-                window.focus(&focus_handle, cx);
                 cx.notify();
             }
             Err(err) => {
-                self.chat_status_hint = Some(format!("创建群聊失败：{err:?}"));
+                self.chat_status_hint = Some(format!("修改群名失败：{err:?}"));
                 cx.notify();
             }
         }
@@ -1025,6 +1181,8 @@ impl HistoryPanel {
             && !self.conversations.iter().any(|c| &c.id == active)
         {
             self.active_conversation_id = None;
+            self.chat_info_mode = chat::ChatInfoMode::Closed;
+            self.group_draft_members.clear();
         }
         if let Some(active_id) = self.active_conversation_id.clone() {
             if mark_active_read {
@@ -2098,13 +2256,14 @@ impl Render for HistoryPanel {
                         file_shares: &self.file_shares,
                         share_port: self.history.sync_share_port(),
                         kvm_status: &kvm_status,
-                        creating_group: self.creating_group,
+                        chat_info_mode: self.chat_info_mode,
                         group_draft_members: &self.group_draft_members,
                         chat_panel: self.chat_panel,
                         share_draft_mode: self.share_draft_mode,
                         chat_input: &self.chat_input,
                         group_name_input: &self.group_name_input,
                         chat_list_scroll_handle: &self.chat_list_scroll_handle,
+                        chat_info_scroll_handle: &self.chat_info_scroll_handle,
                         scroll_handle: &self.chat_scroll_handle,
                         status_hint: self.chat_status_hint.as_deref(),
                     },
@@ -2240,6 +2399,18 @@ impl Render for HistoryPanel {
                 }
                 if key == "escape" {
                     if this.active_tab == PanelTab::Chat {
+                        match this.chat_info_mode {
+                            chat::ChatInfoMode::AddingMembers
+                            | chat::ChatInfoMode::RenamingGroup => {
+                                this.cancel_chat_info_submode(cx);
+                                return;
+                            }
+                            chat::ChatInfoMode::Overview => {
+                                this.close_chat_info(window, cx);
+                                return;
+                            }
+                            chat::ChatInfoMode::Closed => {}
+                        }
                         if this.chat_panel != chat::ChatComposerPanel::None {
                             this.chat_panel = chat::ChatComposerPanel::None;
                             cx.notify();
